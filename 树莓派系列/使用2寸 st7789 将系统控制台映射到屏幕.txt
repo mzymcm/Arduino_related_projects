@@ -21,3 +21,55 @@ dtoverlay=fbtft,spi0-0,st7789v,dc_pin=25,reset_pin=27,led_pin=23,rotate=90,speed
 sudo nano /boot/firmware/cmdline.txt
 
 fbcon=map:10 fbcon=font:VGA8x8
+
+
+
+
+使用蓝牙键盘
+
+DietPi 默认可能没有启用蓝牙模块，需要手动打开。
+sudo dietpi-config
+依次进入 Advanced Options（高级选项） > Bluetooth，选择 Enable（开启）。
+保存并退出。系统会自动加载必要的蓝牙驱动和服务。
+使用 bluetoothctl 配对键盘
+开启蓝牙后，bluez 工具集（包含 bluetoothctl）通常已自动安装。你可以通过以下命令完成配对：
+进入蓝牙控制终端：
+bluetoothctl
+在 [bluetooth]# 提示符下，依次执行：
+power on
+agent on
+default-agent
+scan on
+[NEW] Device 2A:07:98:00:03:CB BT5.2 Mouse
+[NEW] Device 10:18:20:1E:00:02 Bluetooth Keyboard
+
+
+
+
+scan off
+pair 2A:07:98:00:03:CB
+pair 10:18:20:1E:00:02
+
+connect 2A:07:98:00:03:CB
+trust 2A:07:98:00:03:CB
+
+connect 10:18:20:1E:00:02
+trust 10:18:20:1E:00:02
+
+退出：exit。
+
+自动连接：如果你希望每次开机键盘都能自动连上，可以在配对信任后，用 crontab 添加一个开机任务。
+运行 crontab -e，在末尾添加一行：@reboot echo "connect 10:18:20:1E:00:02" | bluetoothctl。
+
+
+请运行以下命令，看键盘有没有出现在系统的输入设备列表里：
+cat /proc/bus/input/devices
+ls -l /dev/input/by-id/
+建议彻底重新配对一次。先移除旧记录：
+bluetoothctl remove 10:18:20:1E:00:02
+然后重启蓝牙服务：
+sudo systemctl restart bluetooth
+再进入 bluetoothctl，先执行 agent on 和 default-agent，然后再 scan on、pair。这次留意屏幕上有没有出现配对码提示，如果有，立刻在键盘上输入并回车。
+
+
+
