@@ -1,0 +1,23 @@
+Linux DietPi 6.18.65+rpt-rpi-v6 #1 Raspbian 1:6.18.65-1+rpt1 (2026-11-27) armv6l GNU/Linux
+使用2寸 st7789 将系统控制台映射到屏幕
+BL	23
+CS	CEO
+DC	25
+RST	27
+SDA	MOSI
+SCL	SCLK
+VCC	3.3V
+GND	GND
+
+请将 /boot/firmware/config.txt 中的 overlay 行更新为：
+dtoverlay=fbtft,spi0-0,st7789v,dc_pin=25,reset_pin=27,led_pin=23,rotate=90,speed=40000000,width=240,height=320
+
+保存文件后重启：sudo reboot
+重启后测试屏幕：sudo cat /dev/urandom > /dev/fb1
+如果屏幕出现雪花噪点，说明驱动已正常工作。
+
+将系统控制台映射到屏幕
+
+sudo nano /boot/firmware/cmdline.txt
+
+fbcon=map:10 fbcon=font:VGA8x8
