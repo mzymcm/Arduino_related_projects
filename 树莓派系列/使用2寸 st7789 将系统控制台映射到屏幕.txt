@@ -40,26 +40,29 @@ power on
 agent on
 default-agent
 scan on
-[NEW] Device 2A:07:98:00:03:CB BT5.2 Mouse
-[NEW] Device 10:18:20:1E:00:02 Bluetooth Keyboard
+
+[NEW] Device 2A:07:98:00:04:C3 BT5.2 Mouse
+[NEW] Device 10:18:20:1E:00:03 Bluetooth Keyboard
 
 
 
 
 scan off
-pair 2A:07:98:00:03:CB
-pair 10:18:20:1E:00:02
+pair 2A:07:98:00:04:C3
+pair 10:18:20:1E:00:03
 
-connect 2A:07:98:00:03:CB
-trust 2A:07:98:00:03:CB
+connect 2A:07:98:00:04:C3
+trust 2A:07:98:00:04:C3
 
-connect 10:18:20:1E:00:02
-trust 10:18:20:1E:00:02
+connect 10:18:20:1E:00:03
+trust 10:18:20:1E:00:03
 
 退出：exit。
 
 自动连接：如果你希望每次开机键盘都能自动连上，可以在配对信任后，用 crontab 添加一个开机任务。
-运行 crontab -e，在末尾添加一行：@reboot echo "connect 10:18:20:1E:00:02" | bluetoothctl。
+运行 crontab -e，在末尾添加一行：@reboot echo "connect 10:18:20:1E:00:03" | bluetoothctl。
+@reboot echo "connect 10:18:20:1E:00:03" | bluetoothctl
+@reboot echo "connect 2A:07:98:00:04:C3" | bluetoothctl
 
 
 请运行以下命令，看键盘有没有出现在系统的输入设备列表里：
