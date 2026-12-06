@@ -41,38 +41,53 @@ agent on
 default-agent
 scan on
 
-[NEW] Device 2A:07:98:00:04:C3 BT5.2 Mouse
-[NEW] Device 10:18:20:1E:00:03 Bluetooth Keyboard
+
+
+[NEW] Device 10:18:20:1E:00:02 Bluetooth Keyboard
+[NEW] Device 2A:07:98:00:04:8D BT5.2 Mouse
+
 
 
 
 
 scan off
-pair 2A:07:98:00:04:C3
-pair 10:18:20:1E:00:03
+pair 10:18:20:1E:00:02
+pair 2A:07:98:00:03:E9
 
-connect 2A:07:98:00:04:C3
-trust 2A:07:98:00:04:C3
+connect 2A:07:98:00:03:E9
+trust 2A:07:98:00:04:8D
 
-connect 10:18:20:1E:00:03
-trust 10:18:20:1E:00:03
+connect 10:18:20:1E:00:02
+trust 10:18:20:1E:00:02
 
 退出：exit。
 
 自动连接：如果你希望每次开机键盘都能自动连上，可以在配对信任后，用 crontab 添加一个开机任务。
 运行 crontab -e，在末尾添加一行：@reboot echo "connect 10:18:20:1E:00:03" | bluetoothctl。
-@reboot echo "connect 10:18:20:1E:00:03" | bluetoothctl
-@reboot echo "connect 2A:07:98:00:04:C3" | bluetoothctl
+@reboot echo "connect 10:18:20:1E:00:02" | bluetoothctl
+@reboot echo "connect 2A:07:98:00:03:E9" | bluetoothctl
 
 
 请运行以下命令，看键盘有没有出现在系统的输入设备列表里：
 cat /proc/bus/input/devices
 ls -l /dev/input/by-id/
 建议彻底重新配对一次。先移除旧记录：
-bluetoothctl remove 10:18:20:1E:00:02
+bluetoothctl remove 10:18:20:1E:00:03
+bluetoothctl remove 2A:07:98:00:04:C3
 然后重启蓝牙服务：
 sudo systemctl restart bluetooth
 再进入 bluetoothctl，先执行 agent on 和 default-agent，然后再 scan on、pair。这次留意屏幕上有没有出现配对码提示，如果有，立刻在键盘上输入并回车。
 
+
+
+========================================
+
+
+
+解决方法：强制系统开机加载 uhid 模块
+
+创建一个配置文件，让系统在启动时自动加载 uhid：
+echo "uhid" | sudo tee /etc/modules-load.d/uhid.conf
+重启树莓派。这个模块必须在蓝牙连接尝试之前加载才有效，仅仅手动 modprobe 有时不够，重启是最稳妥的。
 
 
