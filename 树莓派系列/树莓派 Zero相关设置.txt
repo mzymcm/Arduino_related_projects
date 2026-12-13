@@ -303,27 +303,35 @@ nano app.py
 
 import os
 import re
+import socket
 import struct
+import threading
+import subprocess
 from datetime import datetime
+
 from flask import Flask, request, render_template_string
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 
 app = Flask(__name__)
 
 BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
 UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
 FB_PATH    = "/dev/fb1"
+TTY        = "/dev/tty1"
+
+AUTO_IP_DELAY = 20          # 启动后多少秒切到 IP 屏
 
 os.makedirs(UPLOAD_DIR, exist_ok=True)
-app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024     # 单次上传上限 20MB
-
+app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
 ALLOWED_EXT = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"}
 
+_ip_timer = None
+_timer_lock = threading.Lock()
 
-# ---------- 工具函数 ----------
+
+# ---------------- 基础工具 ----------------
 
 def sanitize_filename(name: str) -> str:
-    """把文件名变安全：去掉路径、过滤特殊字符、保留中英文、限制长度。"""
     name = os.path.basename(name)
     name = re.sub(r"[^\w.\-\u4e00-\u9fff ]+", "_", name, flags=re.UNICODE)
     if len(name) > 100:
@@ -367,14 +375,98 @@ def fit_image(img, w, h):
 
 
 def display_file(path: str):
-    """读取一张图片并显示到屏幕。"""
     src = Image.open(path)
     w, h = get_fb_size()
     write_fb(fit_image(src, w, h))
 
 
+def get_ip() -> str:
+    try:
+        out = subprocess.check_output(["hostname", "-I"], text=True).strip()
+        if out:
+            return out.split()[0]
+    except Exception:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "no-ip"
+
+
+# ---------------- IP 信息屏 ----------------
+
+def show_ip_screen():
+    """清屏并在小屏上显示 IP / 主机名 / 时间。"""
+    try:
+        w, h = get_fb_size()
+        img = Image.new("RGB", (w, h), (0, 0, 0))
+        d = ImageDraw.Draw(img)
+
+        try:
+            f_big = ImageFont.truetype(
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 22)
+            f_sm = ImageFont.truetype(
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 14)
+        except Exception:
+            try:
+                f_big = ImageFont.load_default(size=22)
+            except TypeError:            # 老版本 Pillow
+                f_big = ImageFont.load_default()
+            f_sm = f_big
+
+        ip = get_ip()
+        host = socket.gethostname()
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        d.text((8, 10),  "DietPi",   fill=(0, 255, 255),  font=f_big)
+        d.text((8, 40),  host,       fill=(255, 255, 255), font=f_sm)
+        d.text((8, 80),  "IP:",      fill=(255, 255, 0),  font=f_sm)
+        d.text((8, 100), ip,         fill=(255, 255, 255), font=f_big)
+        d.text((8, 140), now,        fill=(0, 255, 0),    font=f_sm)
+
+        # 先把 tty1 也切到清屏+IP，再把 PIL 图像写入 fb1（最终显示以 fb1 为准）
+        try:
+            with open(TTY, "w") as t:
+                t.write(f"\033[2J\033[H")
+                t.write(f"DietPi {host}\n")
+                t.write(f"IP: {ip}\n")
+                t.write(f"{now}\n")
+        except Exception:
+            pass
+
+        write_fb(img)
+        print(f"[auto] 已切换到 IP 屏：{ip}")
+    except Exception as e:
+        print(f"[auto] 显示 IP 屏失败：{e}")
+
+
+def schedule_ip_screen(delay: int):
+    global _ip_timer
+    with _timer_lock:
+        if _ip_timer is not None:
+            _ip_timer.cancel()
+        _ip_timer = threading.Timer(delay, show_ip_screen)
+        _ip_timer.daemon = True
+        _ip_timer.start()
+        print(f"[auto] {delay} 秒后切换到 IP 屏")
+
+
+def cancel_ip_timer():
+    global _ip_timer
+    with _timer_lock:
+        if _ip_timer is not None:
+            _ip_timer.cancel()
+            _ip_timer = None
+            print("[auto] 已取消定时切换（用户上传了新图片）")
+
+
+# ---------------- 上传目录 ----------------
+
 def latest_upload():
-    """返回 uploads 目录下最新（mtime 最大）的图片路径，没有则 None。"""
     try:
         files = []
         for name in os.listdir(UPLOAD_DIR):
@@ -392,24 +484,21 @@ def latest_upload():
 
 
 def save_upload(file_storage):
-    """保存上传文件，返回实际保存路径。同一秒重复上传也不会覆盖。"""
     original = sanitize_filename(file_storage.filename)
-    ts       = datetime.now().strftime("%Y%m%d_%H%M%S")
-    base     = f"{ts}_{original}"
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    base = f"{ts}_{original}"
     root, ext = os.path.splitext(base)
     save_path = os.path.join(UPLOAD_DIR, base)
-
     i = 1
     while os.path.exists(save_path):
         save_path = os.path.join(UPLOAD_DIR, f"{root}_{i}{ext}")
         i += 1
-
     file_storage.seek(0)
     file_storage.save(save_path)
     return save_path
 
 
-# ---------- 网页 ----------
+# ---------------- Flask ----------------
 
 HTML_PAGE = """
 <!doctype html>
@@ -423,8 +512,8 @@ HTML_PAGE = """
   {% if msg %}<p style="color:green;">{{ msg }}</p>{% endif %}
   {% if err %}<p style="color:red;">{{ err }}</p>{% endif %}
   <p style="color:#888;font-size:0.9em;">
-    图片会保存到 <code>~/tft-uploader/uploads/</code>，
-    程序启动时自动加载最新的一张。
+    图片保存到 <code>~/tft-uploader/uploads/</code>；
+    程序启动时显示最新一张，{{ delay }} 秒后自动切换到 IP 屏。
   </p>
 </body></html>
 """
@@ -435,29 +524,34 @@ def index():
     if request.method == "POST":
         f = request.files.get("image")
         if not f or f.filename == "":
-            return render_template_string(HTML_PAGE, err="请选择一张图片")
+            return render_template_string(
+                HTML_PAGE, err="请选择一张图片", delay=AUTO_IP_DELAY)
 
         save_path = save_upload(f)
         try:
             display_file(save_path)
         except UnidentifiedImageError:
             os.remove(save_path)
-            return render_template_string(HTML_PAGE, err="无法解析该图片，已删除")
+            return render_template_string(
+                HTML_PAGE, err="无法解析该图片，已删除", delay=AUTO_IP_DELAY)
         except Exception as e:
             return render_template_string(
-                HTML_PAGE, err=f"已保存但显示失败：{e}"
-            )
+                HTML_PAGE, err=f"已保存但显示失败：{e}", delay=AUTO_IP_DELAY)
+
+        # 用户主动上传，取消自动切 IP 屏
+        cancel_ip_timer()
 
         return render_template_string(
-            HTML_PAGE, msg=f"已显示并保存：{os.path.basename(save_path)}"
+            HTML_PAGE,
+            msg=f"已显示并保存：{os.path.basename(save_path)}",
+            delay=AUTO_IP_DELAY,
         )
 
-    return render_template_string(HTML_PAGE)
+    return render_template_string(HTML_PAGE, delay=AUTO_IP_DELAY)
 
 
 @app.route("/replay")
 def replay():
-    """手动重放最新一张（方便调试或清屏后恢复）。"""
     latest = latest_upload()
     if not latest:
         return "uploads 目录为空", 404
@@ -465,18 +559,27 @@ def replay():
     return f"已重放：{os.path.basename(latest)}"
 
 
-# ---------- 启动时加载最新图片 ----------
+@app.route("/ip")
+def ip_screen():
+    show_ip_screen()
+    return f"已切换到 IP 屏：{get_ip()}"
+
+
+# ---------------- 启动 ----------------
 
 if __name__ == "__main__":
     latest = latest_upload()
     if latest:
         try:
             display_file(latest)
-            print(f"[startup] 已加载最新图片：{latest}")
+            print(f"[startup] 显示最新图片：{latest}")
+            schedule_ip_screen(AUTO_IP_DELAY)
         except Exception as e:
-            print(f"[startup] 加载失败：{e}")
+            print(f"[startup] 加载图片失败：{e}，直接显示 IP 屏")
+            show_ip_screen()
     else:
-        print("[startup] uploads 目录为空，跳过预加载")
+        print("[startup] uploads 为空，直接显示 IP 屏")
+        show_ip_screen()
 
     app.run(host="0.0.0.0", port=5000, debug=False)
 
