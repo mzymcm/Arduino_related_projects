@@ -301,24 +301,44 @@ nano app.py
 写入：
 ======================== python ====
 
-import io
+import os
+import re
 import struct
+from datetime import datetime
 from flask import Flask, request, render_template_string
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 app = Flask(__name__)
 
-FB_PATH = "/dev/fb1"
+BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
+UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
+FB_PATH    = "/dev/fb1"
+
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024     # 单次上传上限 20MB
+
+ALLOWED_EXT = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"}
+
+
+# ---------- 工具函数 ----------
+
+def sanitize_filename(name: str) -> str:
+    """把文件名变安全：去掉路径、过滤特殊字符、保留中英文、限制长度。"""
+    name = os.path.basename(name)
+    name = re.sub(r"[^\w.\-\u4e00-\u9fff ]+", "_", name, flags=re.UNICODE)
+    if len(name) > 100:
+        root, ext = os.path.splitext(name)
+        name = root[:80] + ext
+    return name or "image"
 
 
 def get_fb_size():
-    """从驱动读取 framebuffer 的实际尺寸（rotate 后宽高可能已交换）。"""
     with open("/sys/class/graphics/fb1/virtual_size") as f:
         w, h = f.read().strip().split(",")
         return int(w), int(h)
 
 
-def to_rgb565_bytes(img: Image.Image, order="<") -> bytes:
+def to_rgb565_bytes(img, order="<"):
     px = img.load()
     w, h = img.size
     out = bytearray(w * h * 2)
@@ -333,19 +353,63 @@ def to_rgb565_bytes(img: Image.Image, order="<") -> bytes:
     return bytes(out)
 
 
-def write_fb(img: Image.Image):
+def write_fb(img):
     with open(FB_PATH, "wb") as f:
         f.write(to_rgb565_bytes(img))
 
 
-def fit_image(img: Image.Image, w: int, h: int) -> Image.Image:
-    """等比缩放到 framebuffer 尺寸，居中黑边填充。"""
+def fit_image(img, w, h):
     img = img.convert("RGB")
     img.thumbnail((w, h), Image.Resampling.LANCZOS)
     canvas = Image.new("RGB", (w, h), (0, 0, 0))
     canvas.paste(img, ((w - img.width) // 2, (h - img.height) // 2))
     return canvas
 
+
+def display_file(path: str):
+    """读取一张图片并显示到屏幕。"""
+    src = Image.open(path)
+    w, h = get_fb_size()
+    write_fb(fit_image(src, w, h))
+
+
+def latest_upload():
+    """返回 uploads 目录下最新（mtime 最大）的图片路径，没有则 None。"""
+    try:
+        files = []
+        for name in os.listdir(UPLOAD_DIR):
+            if os.path.splitext(name)[1].lower() not in ALLOWED_EXT:
+                continue
+            path = os.path.join(UPLOAD_DIR, name)
+            if os.path.isfile(path):
+                files.append((os.path.getmtime(path), path))
+        if not files:
+            return None
+        files.sort(reverse=True)
+        return files[0][1]
+    except Exception:
+        return None
+
+
+def save_upload(file_storage):
+    """保存上传文件，返回实际保存路径。同一秒重复上传也不会覆盖。"""
+    original = sanitize_filename(file_storage.filename)
+    ts       = datetime.now().strftime("%Y%m%d_%H%M%S")
+    base     = f"{ts}_{original}"
+    root, ext = os.path.splitext(base)
+    save_path = os.path.join(UPLOAD_DIR, base)
+
+    i = 1
+    while os.path.exists(save_path):
+        save_path = os.path.join(UPLOAD_DIR, f"{root}_{i}{ext}")
+        i += 1
+
+    file_storage.seek(0)
+    file_storage.save(save_path)
+    return save_path
+
+
+# ---------- 网页 ----------
 
 HTML_PAGE = """
 <!doctype html>
@@ -358,6 +422,10 @@ HTML_PAGE = """
   </form>
   {% if msg %}<p style="color:green;">{{ msg }}</p>{% endif %}
   {% if err %}<p style="color:red;">{{ err }}</p>{% endif %}
+  <p style="color:#888;font-size:0.9em;">
+    图片会保存到 <code>~/tft-uploader/uploads/</code>，
+    程序启动时自动加载最新的一张。
+  </p>
 </body></html>
 """
 
@@ -368,17 +436,48 @@ def index():
         f = request.files.get("image")
         if not f or f.filename == "":
             return render_template_string(HTML_PAGE, err="请选择一张图片")
+
+        save_path = save_upload(f)
         try:
-            src = Image.open(io.BytesIO(f.read()))
-        except Exception:
-            return render_template_string(HTML_PAGE, err="无法解析该图片")
-        w, h = get_fb_size()          # 动态读取，不硬编码
-        write_fb(fit_image(src, w, h))
-        return render_template_string(HTML_PAGE, msg=f"已显示：{f.filename}")
+            display_file(save_path)
+        except UnidentifiedImageError:
+            os.remove(save_path)
+            return render_template_string(HTML_PAGE, err="无法解析该图片，已删除")
+        except Exception as e:
+            return render_template_string(
+                HTML_PAGE, err=f"已保存但显示失败：{e}"
+            )
+
+        return render_template_string(
+            HTML_PAGE, msg=f"已显示并保存：{os.path.basename(save_path)}"
+        )
+
     return render_template_string(HTML_PAGE)
 
 
+@app.route("/replay")
+def replay():
+    """手动重放最新一张（方便调试或清屏后恢复）。"""
+    latest = latest_upload()
+    if not latest:
+        return "uploads 目录为空", 404
+    display_file(latest)
+    return f"已重放：{os.path.basename(latest)}"
+
+
+# ---------- 启动时加载最新图片 ----------
+
 if __name__ == "__main__":
+    latest = latest_upload()
+    if latest:
+        try:
+            display_file(latest)
+            print(f"[startup] 已加载最新图片：{latest}")
+        except Exception as e:
+            print(f"[startup] 加载失败：{e}")
+    else:
+        print("[startup] uploads 目录为空，跳过预加载")
+
     app.run(host="0.0.0.0", port=5000, debug=False)
 
 
@@ -580,3 +679,12 @@ if __name__ == "__main__":
 ==========================诊断脚本 probe.py ============
 
 python3 probe.py
+
+
+
+
+
+sudo con2fbmap 1 1
+
+sudo dd if=/dev/zero of=/dev/fb1
+reset
