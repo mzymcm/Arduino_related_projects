@@ -1,0 +1,269 @@
+树莓派 Zero相关设置
+
+操作系统：DietPi 系统
+
+使用ST77789显示屏：
+
+BL	23
+CS	CEO
+DC	25
+RST	27
+SDA	MOSI
+SCL	SCLK
+VCC	3.3V
+GND	GND
+
+
+cmdline.txt：
+root=PARTUUID=4fd86b53-02 rootfstype=ext4 rootwait fsck.repair=yes net.ifnames=0 logo.nologo console=ttyS0,115200 console=tty1 fbcon=map:10 fbcon=font:VGA8x8
+
+config.txt：
+dtoverlay=fbtft,spi0-0,st7789v,dc_pin=25,reset_pin=27,led_pin=23,rotate=90,speed=40000000,width=240,height=320
+auto_initramfs=1
+initramfs initramfs followkernel
+
+
+安装 openssh-sftp-server
+sudo apt update
+sudo apt install openssh-sftp-server
+
+
+
+
+
+
+
+
+
+
+
+Comitup 在 DietPi 上的安装与配置指南
+以下内容基于你本次实际成功的过程整理，重点保留了对 DietPi 环境有特殊要求的步骤。在其他基于 NetworkManager 的 Raspberry Pi OS 系统上，大部分步骤可以简化。
+
+一、前置条件
+树莓派系统：DietPi（本次为 Trixie 版本）
+
+无线网卡：BCM43430/1（brcmfmac 驱动）
+
+需要物理或 SSH 访问权限
+
+已安装 rfkill（用于射频状态排查，可选但推荐）
+
+二、安装 Comitup
+bash
+sudo apt update
+sudo apt install comitup
+如果遇到 403 Forbidden 或 DNS 解析失败，先把 APT 源替换为国内镜像：
+
+bash
+sudo sed -i.bak \
+  -e "s|raspbian.raspberrypi.com|mirrors.ustc.edu.cn/raspbian|g" \
+  /etc/apt/sources.list
+
+sudo sed -i.bak \
+  -e "s|archive.raspberrypi.com|mirrors.ustc.edu.cn/raspberrypi|g" \
+  /etc/apt/sources.list.d/raspi.list
+
+sudo apt update
+sudo apt install comitup
+三、关键步骤：解除 DietPi 的 ifupdown 对 wlan0 的控制
+这是本次排查中最核心的一步。DietPi 默认用 ifupdown 管理 wlan0，会与 Comitup 依赖的 NetworkManager 争夺控制权，导致 wlan0 变为 unavailable。
+
+1. 停止并禁用独立 wpa_supplicant 服务
+bash
+sudo systemctl stop wpa_supplicant
+sudo systemctl disable wpa_supplicant
+systemctl is-enabled wpa_supplicant
+确认输出为 disabled。如果输出 masked，执行 sudo systemctl unmask wpa_supplicant，但不要手动启动它——NetworkManager 会按需通过 D-Bus 激活它。
+
+2. 移走 interfaces.d 下的 wlan0 配置
+bash
+sudo mv /etc/network/interfaces.d/wlan0.conf /root/wlan0.conf.bak
+3. 注释掉 interfaces 中的 source 行
+bash
+sudo nano /etc/network/interfaces
+将：
+
+conf
+source interfaces.d/*
+改为：
+
+conf
+# source interfaces.d/*
+这一步是阻止 DietPi 的机制在将来重新生成 wlan0.conf 后被加载。
+
+4. 停止 ifup@wlan0 实例
+bash
+sudo systemctl stop ifup@wlan0
+ifup@wlan0 通常显示为 static，无法 disable，停止即可；由于 source 行已注释，它不会再被自动触发。
+
+5. 确保 NetworkManager 允许管理由 ifupdown 定义的接口
+bash
+grep -A1 "\[ifupdown\]" /etc/NetworkManager/NetworkManager.conf
+确保为：
+
+ini
+[ifupdown]
+managed=true
+四、处理 brcmfmac 驱动兼容性
+在 BCM43430/1 上，如果 NetworkManager 无法把 wlan0 初始化为 AP 模式，需要给驱动加参数。本次确认有效的是 roamoff=1（feature_disable=0x82000 在当前驱动版本下不是有效参数，但写入文件无副作用）。
+
+创建永久配置：
+
+bash
+echo "options brcmfmac roamoff=1" | sudo tee /etc/modprobe.d/brcmfmac.conf
+立即生效（无需重启）：
+
+bash
+sudo systemctl stop NetworkManager
+sudo modprobe -r brcmfmac_cyw 2>/dev/null
+sudo modprobe -r brcmfmac
+sudo modprobe brcmfmac roamoff=1
+sudo ip link set wlan0 up
+sudo systemctl start NetworkManager
+验证参数生效：
+
+bash
+cat /sys/module/brcmfmac/parameters/roamoff
+应输出 1。
+
+五、检查端口冲突（DHCP/DNS）
+Comitup 内置 dnsmasq 需要 53 和 67 端口。检查：
+
+bash
+sudo ss -tulpn | grep -E ':53|:67'
+如果发现 systemd-resolved 或全局 dnsmasq 占用，屏蔽它们：
+
+bash
+sudo systemctl mask systemd-resolved
+sudo systemctl mask dnsmasq.service
+如果屏蔽 systemd-resolved 后 DNS 异常，手动写入公共 DNS：
+
+bash
+echo -e "nameserver 1.1.1.1\nnameserver 8.8.8.8" | sudo tee /etc/resolv.conf
+本次在 DietPi 上这两个端口本来就是空闲的，无需处理。
+
+六、启动 Comitup 并验证
+bash
+# 清理残留
+sudo killall wpa_supplicant 2>/dev/null
+sudo rm -f /run/wpa_supplicant/wlan0
+
+# 启动
+sudo systemctl start comitup
+sleep 5
+
+# 检查状态
+nmcli device status
+sudo journalctl -u comitup -n 30 --no-pager
+sudo ss -tulpn | grep ':80'
+成功标志：
+
+nmcli device status 中 wlan0 为 connected，CONNECTION 显示 comitup-xxxx
+
+日志中 dnsmasq 正常启动，DHCP 范围为 10.41.0.100 起
+
+comitup-web 在 0.0.0.0:80 监听
+
+七、使用热点配置 Wi-Fi
+手机或电脑连接 comitup-xxxx 热点（无密码）
+
+浏览器访问 http://10.41.0.1
+
+选择目标 Wi-Fi，输入密码，点击连接
+
+连接成功后热点自动消失，wlan0 切换到客户端模式
+
+注意：在热点模式下 ping 1.1.1.1 不通是正常的，因为树莓派此时没有上游网络。
+
+八、设置开机自启
+bash
+sudo systemctl enable comitup
+systemctl is-enabled comitup
+应输出 enabled。
+
+九、故障转移行为说明
+Comitup 会自动处理以下场景：
+
+场景	行为
+开机时有已知 Wi-Fi	直接连接，不创建热点
+开机时无已知 Wi-Fi	创建 comitup-xxxx 热点
+运行中 Wi-Fi 丢失	自动切换到热点模式
+热点模式下已知 Wi-Fi 恢复	约每 3 分钟尝试重连，成功后自动关闭热点
+十、重启后的验证清单
+冷启动后依次检查：
+
+bash
+# 1. 驱动参数生效
+cat /sys/module/brcmfmac/parameters/roamoff
+
+# 2. Comitup 运行
+systemctl status comitup --no-pager
+
+# 3. wlan0 状态
+nmcli device status
+
+# 4. Web 服务监听
+sudo ss -tulpn | grep ':80'
+
+# 5. ifupdown 是否重新生成配置（应为空）
+ls /etc/network/interfaces.d/
+十一、若未来重启后 wlan0 又变 unavailable
+按以下顺序排查：
+
+journalctl -b | grep -i -E "brcmfmac|wlan0" | tail -30 —— 确认驱动参数在启动时是否加载
+
+ls /etc/network/interfaces.d/ —— 确认 wlan0.conf 是否被 DietPi 重新生成
+
+systemctl is-enabled wpa_supplicant —— 确认仍为 disabled 而非 masked
+
+grep -n "source interfaces" /etc/network/interfaces —— 确认 source 行仍被注释
+
+如 wlan0.conf 被重新生成，移走它并再次确认 source 行注释状态。若问题反复出现，说明 DietPi 的某个后台机制在重建配置，可用 inotifywait -m /etc/network/interfaces.d/ 监控是哪个进程在写入。
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+===========================   ttyd.arm =============
+wget https://github.com/tsl0922/ttyd/releases/download/1.7.7/ttyd.arm -O ttyd
+chmod +x ttyd
+./ttyd -c 你的用户名:你的强密码 -p 7681 bash
+
+这时可以在浏览器中录入如：http://192.168.1.154:7681/  进行客户端操作了。
+如果想开机启动：
+
+sudo nano /etc/systemd/system/ttyd.service
+
+[Unit]
+Description=ttyd Web Terminal
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/root/ttyd -W -c root:mzy1029 -p 7681 /bin/bash -l
+Restart=always
+RestartSec=3
+WorkingDirectory=/root
+
+[Install]
+WantedBy=multi-user.target
+
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now ttyd.service
+sudo systemctl status ttyd.service  # 检查状态是否为 active
+
