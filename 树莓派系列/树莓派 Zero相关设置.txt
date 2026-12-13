@@ -267,3 +267,316 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now ttyd.service
 sudo systemctl status ttyd.service  # 检查状态是否为 active
 
+
+
+
+
+
+
+
+
+
+
+
+=====================================
+
+在 DietPi 上通过浏览器上传图片并显示到 ST7789 屏幕
+
+
+安装依赖
+DietPi 默认非常精简，需要手动安装 Pillow 和 Flask：
+sudo apt update
+sudo apt install -y python3-pil python3-flask
+Pillow 用于图片缩放和像素格式转换，Flask 用于提供上传网页和接收图片。
+
+
+
+
+
+===========  app.py
+
+
+cd ~/tft-uploader
+nano app.py
+写入：
+======================== python ====
+
+import io
+import struct
+from flask import Flask, request, render_template_string
+from PIL import Image
+
+app = Flask(__name__)
+
+FB_PATH = "/dev/fb1"
+
+
+def get_fb_size():
+    """从驱动读取 framebuffer 的实际尺寸（rotate 后宽高可能已交换）。"""
+    with open("/sys/class/graphics/fb1/virtual_size") as f:
+        w, h = f.read().strip().split(",")
+        return int(w), int(h)
+
+
+def to_rgb565_bytes(img: Image.Image, order="<") -> bytes:
+    px = img.load()
+    w, h = img.size
+    out = bytearray(w * h * 2)
+    i = 0
+    pack = struct.pack
+    for y in range(h):
+        for x in range(w):
+            r, g, b = px[x, y]
+            v = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
+            out[i:i + 2] = pack(order + "H", v)
+            i += 2
+    return bytes(out)
+
+
+def write_fb(img: Image.Image):
+    with open(FB_PATH, "wb") as f:
+        f.write(to_rgb565_bytes(img))
+
+
+def fit_image(img: Image.Image, w: int, h: int) -> Image.Image:
+    """等比缩放到 framebuffer 尺寸，居中黑边填充。"""
+    img = img.convert("RGB")
+    img.thumbnail((w, h), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGB", (w, h), (0, 0, 0))
+    canvas.paste(img, ((w - img.width) // 2, (h - img.height) // 2))
+    return canvas
+
+
+HTML_PAGE = """
+<!doctype html>
+<html><head><meta charset="utf-8"><title>ST7789 图片上传</title></head>
+<body style="font-family:sans-serif;max-width:480px;margin:2em auto;">
+  <h2>上传图片到 ST7789</h2>
+  <form method="post" enctype="multipart/form-data">
+    <input type="file" name="image" accept="image/*" required>
+    <button type="submit">显示到屏幕</button>
+  </form>
+  {% if msg %}<p style="color:green;">{{ msg }}</p>{% endif %}
+  {% if err %}<p style="color:red;">{{ err }}</p>{% endif %}
+</body></html>
+"""
+
+
+@app.route("/", methods=["GET", "POST"])
+def index():
+    if request.method == "POST":
+        f = request.files.get("image")
+        if not f or f.filename == "":
+            return render_template_string(HTML_PAGE, err="请选择一张图片")
+        try:
+            src = Image.open(io.BytesIO(f.read()))
+        except Exception:
+            return render_template_string(HTML_PAGE, err="无法解析该图片")
+        w, h = get_fb_size()          # 动态读取，不硬编码
+        write_fb(fit_image(src, w, h))
+        return render_template_string(HTML_PAGE, msg=f"已显示：{f.filename}")
+    return render_template_string(HTML_PAGE)
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=False)
+
+
+======================== python ====
+python3 app.py
+浏览器访问 http://<树莓派IP>:5000，上传一张真实图片。
+
+
+让服务后台常驻（SSH 断开也不停）：
+sudo nano /etc/systemd/system/tft-uploader.service
+
+
+[Unit]
+Description=ST7789 Image Uploader
+After=network.target
+
+[Service]
+User=root
+WorkingDirectory=/root/tft-uploader
+ExecStart=/usr/bin/python3 /root/tft-uploader/app.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+
+
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now tft-uploader
+
+
+
+
+
+
+==========================诊断脚本 probe.py ============
+
+cd ~/tft-uploader
+nano probe.py
+
+
+
+#!/usr/bin/env python3
+"""ST7789 屏幕诊断工具"""
+import os, struct
+from PIL import Image, ImageDraw, ImageFont
+
+FB = "/dev/fb1"
+
+
+def read_fb_info():
+    info = {}
+    for f in ["virtual_size", "stride", "bits_per_pixel", "rotate", "name"]:
+        p = f"/sys/class/graphics/fb1/{f}"
+        try:
+            with open(p) as fh:
+                info[f] = fh.read().strip()
+        except Exception:
+            info[f] = "<不可读>"
+    return info
+
+
+def get_fb_size():
+    try:
+        with open("/sys/class/graphics/fb1/virtual_size") as f:
+            w, h = f.read().strip().split(",")
+            return int(w), int(h)
+    except Exception:
+        return 240, 320
+
+
+def img_to_rgb565(img, order="<"):
+    w, h = img.size
+    px = img.load()
+    out = bytearray(w * h * 2)
+    i = 0
+    pack = struct.pack
+    for y in range(h):
+        for x in range(w):
+            r, g, b = px[x, y]
+            v = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
+            out[i:i + 2] = pack(order + "H", v)
+            i += 2
+    return bytes(out)
+
+
+def write_img(img, order="<"):
+    data = img_to_rgb565(img, order)
+    with open(FB, "wb") as f:
+        f.write(data)
+    return len(data)
+
+
+def show_solid(rgb, w, h, order="<"):
+    return write_img(Image.new("RGB", (w, h), rgb), order)
+
+
+def show_border(w, h, order="<"):
+    img = Image.new("RGB", (w, h), (0, 0, 0))
+    d = ImageDraw.Draw(img)
+    for t in range(3):
+        d.rectangle([t, t, w - 1 - t, h - 1 - t], outline=(255, 0, 0))
+    return write_img(img, order)
+
+
+def show_stripes(w, h, order="<"):
+    """7 色水平条纹，每条 20px，用于判断是否重复平铺"""
+    colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255),
+              (255, 255, 0), (255, 0, 255), (0, 255, 255), (255, 255, 255)]
+    img = Image.new("RGB", (w, h), (0, 0, 0))
+    d = ImageDraw.Draw(img)
+    stripe = 20
+    for i, y in enumerate(range(0, h, stripe)):
+        d.rectangle([0, y, w - 1, min(y + stripe - 1, h - 1)], fill=colors[i % 7])
+    return write_img(img, order)
+
+
+def show_corners(w, h, order="<"):
+    """四角标记 + 中心黄十字"""
+    img = Image.new("RGB", (w, h), (0, 0, 0))
+    d = ImageDraw.Draw(img)
+    s = min(w, h) // 8
+    d.rectangle([0, 0, s, s], fill=(255, 0, 0))                   # 左上红
+    d.rectangle([w - s, 0, w - 1, s], fill=(0, 255, 0))           # 右上绿
+    d.rectangle([0, h - s, s, h - 1], fill=(0, 0, 255))           # 左下蓝
+    d.rectangle([w - s, h - s, w - 1, h - 1], fill=(255, 255, 255))  # 右下白
+    d.line([(w // 2, 0), (w // 2, h)], fill=(255, 255, 0), width=1)
+    d.line([(0, h // 2), (w, h // 2)], fill=(255, 255, 0), width=1)
+    return write_img(img, order)
+
+
+def show_text(w, h, order="<"):
+    img = Image.new("RGB", (w, h), (0, 0, 0))
+    d = ImageDraw.Draw(img)
+    try:
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 20)
+    except Exception:
+        font = ImageFont.load_default()
+    d.text((5, 5), "TOP-LEFT", fill=(255, 255, 255), font=font)
+    d.text((5, h // 2 - 10), "MIDDLE", fill=(0, 255, 255), font=font)
+    d.text((5, h - 30), "BOTTOM", fill=(255, 255, 0), font=font)
+    return write_img(img, order)
+
+
+def main():
+    print("=" * 60)
+    print("ST7789 屏幕诊断工具")
+    print("=" * 60)
+    info = read_fb_info()
+    print("\n[驱动报告的 framebuffer 信息]")
+    for k in ["virtual_size", "stride", "bits_per_pixel", "rotate", "name"]:
+        print(f"  {k:20s} = {info.get(k, '?')}")
+
+    W, H = get_fb_size()
+    print(f"\n>>> 驱动认为的尺寸: {W} x {H}  (每帧 {W * H * 2} 字节)")
+
+    while True:
+        print("\n" + "-" * 60)
+        print("选择测试项：")
+        print("  1) 清屏（黑）")
+        print("  2) 纯红  3) 纯绿  4) 纯蓝")
+        print("  5) 红边框 + 黑底（看清有效显示区域边界）")
+        print("  6) 彩色水平条纹（判断平铺/重复）")
+        print("  7) 四角标记 + 中心十字（判断方向）")
+        print("  8) 文字 TOP / MIDDLE / BOTTOM")
+        print("  0) 退出")
+        choice = input("请选择: ").strip()
+
+        try:
+            if choice == "0":
+                break
+            elif choice == "1":
+                print(f"  写入 {show_solid((0,0,0), W, H)} 字节")
+            elif choice == "2":
+                print(f"  写入 {show_solid((255,0,0), W, H)} 字节")
+            elif choice == "3":
+                print(f"  写入 {show_solid((0,255,0), W, H)} 字节")
+            elif choice == "4":
+                print(f"  写入 {show_solid((0,0,255), W, H)} 字节")
+            elif choice == "5":
+                print(f"  写入 {show_border(W, H)} 字节")
+            elif choice == "6":
+                print(f"  写入 {show_stripes(W, H)} 字节")
+            elif choice == "7":
+                print(f"  写入 {show_corners(W, H)} 字节")
+            elif choice == "8":
+                print(f"  写入 {show_text(W, H)} 字节")
+            else:
+                print("  无效选项")
+        except Exception as e:
+            print(f"  写入失败: {e}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+==========================诊断脚本 probe.py ============
+
+python3 probe.py
