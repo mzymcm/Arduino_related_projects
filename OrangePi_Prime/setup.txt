@@ -477,3 +477,15 @@ deb http://mirrors.ustc.edu.cn/ubuntu-ports/ focal-updates main restricted unive
 deb http://mirrors.ustc.edu.cn/ubuntu-ports/ focal-backports main restricted universe multiverse
 EOF
 sudo apt update
+
+
+
+
+
+
+
+针对 Orange Pi Prime 的 Wi-Fi 稳定性问题有一个经典的解决方案。虽然它主要解决的是空闲掉线问题，但禁用驱动的内部省电逻辑，有时也能间接规避热重启时的时序冲突。
+
+bash
+echo "options r8723bs rtw_power_mgnt=0 rtw_enusbss=0" | sudo tee /etc/modprobe.d/r8723bs.conf
+保存后重启，观察 reboot 后网络是否恢复。
