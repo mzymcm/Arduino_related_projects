@@ -489,3 +489,37 @@ sudo apt update
 bash
 echo "options r8723bs rtw_power_mgnt=0 rtw_enusbss=0" | sudo tee /etc/modprobe.d/r8723bs.conf
 保存后重启，观察 reboot 后网络是否恢复。
+
+
+
+
+
+安装 LXDE（极致轻量）
+# 安装 LXDE 和 X11 基础
+sudo apt install xorg lxde -y
+# 设置默认启动到图形界面
+sudo systemctl set-default graphical.target
+
+
+
+sudo apt update
+sudo apt install xrdp xorgxrdp -y
+
+# 为当前用户（root）配置 LXDE 会话
+echo "lxsession -s LXDE -e LXDE" > ~/.xsession
+
+# 重启 xrdp 服务
+sudo systemctl restart xrdp
+sudo systemctl enable xrdp  # 可选：设置开机自启
+
+
+sudo apt update
+# 推荐：安装文泉驿正黑和微米黑，轻量且覆盖常用汉字
+sudo apt install -y fonts-wqy-zenhei fonts-wqy-microhei
+# 务必刷新字体缓存，否则新字体不会立即生效
+sudo fc-cache -fv
+
+echo "export LANG=zh_CN.UTF-8" >> ~/.profile
+echo "export LANGUAGE=zh_CN:zh" >> ~/.profile
+
+sudo systemctl restart xrdp
