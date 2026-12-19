@@ -223,6 +223,39 @@ grep -n "source interfaces" /etc/network/interfaces —— 确认 source 行仍�
 
 
 
+崩溃原因：Wi-Fi名中的中文编码不兼容
+日志中的UnicodeDecodeError: 'utf-8' codec can't decode byte 0x82表明，Comitup扫描到一个SSID包含非UTF-8字节，在iwscan.py中强行解码时崩溃。这个错误中断了后台扫描进程，导致主进程无法响应DBus请求，comitup-cli和Web服务随之卡死。
+
+🛠️ 三种解决方案（按推荐排序）
+方案一：根本修复（直接改源码）
+修改/usr/share/comitup/comitup/iwscan.py，在解码失败时跳过该网络而不是崩溃。
+
+备份文件：
+
+bash
+sudo cp /usr/share/comitup/comitup/iwscan.py /usr/share/comitup/comitup/iwscan.py.bak
+编辑文件：
+
+bash
+sudo nano /usr/share/comitup/comitup/iwscan.py
+找到decode_x函数（约74行），将解码部分修改为：
+
+python
+# 原代码
+return blist.decode("utf-8")
+
+# 修改为（加入容错）
+try:
+    return blist.decode("utf-8")
+except UnicodeDecodeError:
+    return blist.decode("utf-8", errors="replace")  # 或 return None
+保存并重启：
+
+bash
+sudo systemctl restart comitup
+重启后Comitup能跳过有问题的Wi-Fi，恢复正常。
+
+
 
 
 
