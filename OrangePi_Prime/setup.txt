@@ -523,3 +523,821 @@ echo "export LANG=zh_CN.UTF-8" >> ~/.profile
 echo "export LANGUAGE=zh_CN:zh" >> ~/.profile
 
 sudo systemctl restart xrdp
+
+
+
+
+
+
+============板载红外模块的使用===========
+安装编译环境
+apt update
+apt install build-essential -y
+build-essential 包含了 gcc、g++、make 以及 libc6-dev 等核心开发包。
+
+安装 ir-keytable
+sudo apt update
+sudo apt install -y ir-keytable
+安装完成后，再运行 ir-keytable 就能看到红外设备的信息了。
+
+
+================================================ 红外遥控器智能分析器 ============== begin
+/*
+ * Orange Pi Prime 红外遥控器智能分析器
+ *
+ * 修复：过滤 sunxi-ir 驱动的 0xFFFFFF 幽灵空闲事件，
+ *       避免污染 NEC 帧数据导致解码失败
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <signal.h>
+#include <errno.h>
+#include <sys/ioctl.h>
+#include <linux/lirc.h>
+#define MAX_FRAME     128
+#define MAX_EVENT_US  100000   
+/* 超过 100ms 的事件视为帧边界 */
+#define C_RESET  "\033[0m"
+#define C_GREEN  "\033[1;32m"
+#define C_YELLOW "\033[1;33m"
+#define C_CYAN   "\033[1;36m"
+#define C_RED    "\033[1;31m"
+#define C_BOLD   "\033[1m"
+static volatile sig_atomic_t running = 1;
+static void handle_sigint(int sig) {
+	(void)sig;
+	running = 0;
+}
+static int near(uint32_t v, uint32_t target, int percent) {
+	uint32_t low  = target * (100 - percent) / 100;
+	uint32_t high = target * (100 + percent) / 100;
+	return v >= low && v <= high;
+}
+static void print_bin8(uint8_t v) {
+	for (int i = 7; i >= 0; i--) putchar((v >> i) & 1 ? '1' : '0');
+}
+typedef struct {
+	uint32_t dur[MAX_FRAME];
+	int      is_pulse[MAX_FRAME];
+	int      count;
+}
+Frame;
+static int decode_nec(Frame *f, uint8_t *addr, uint8_t *cmd) {
+	if (f->count < 66) return 0;
+	/* 引导码必须落在第 0、1 位 */
+	if (!f->is_pulse[0] || !near(f->dur[0], 9000, 25)) return 0;
+	if (f->is_pulse[1]  || !near(f->dur[1], 4500, 25)) return 0;
+	uint8_t bytes[4] = {
+		0, 0, 0, 0
+	}
+	;
+	for (int b = 0; b < 32; b++) {
+		int i = 2 + b * 2;
+		if (i + 1 >= f->count) return 0;
+		if (!f->is_pulse[i] || !near(f->dur[i], 560, 40)) return 0;
+		if (f->is_pulse[i + 1]) return 0;
+		int bit;
+		if      (near(f->dur[i + 1],  560, 40)) bit = 0; else if (near(f->dur[i + 1], 1690, 40)) bit = 1; else return 0;
+		bytes[b / 8] |= (bit << (b % 8));
+	}
+	if ((bytes[0] ^ bytes[1]) != 0xFF) return 0;
+	if ((bytes[2] ^ bytes[3]) != 0xFF) return 0;
+	*addr = bytes[0];
+	*cmd  = bytes[2];
+	return 1;
+}
+static void print_nec_result(uint8_t addr, uint8_t cmd) {
+	printf("\n" C_GREEN
+	           "======================================================\n"
+	           "  ⚡ 检测到 NEC 红外按键！\n"
+	           "======================================================" C_RESET "\n\n");
+	printf("  设备地址 (Address) : " C_CYAN "0x%02X" C_RESET "  (", addr);
+	print_bin8(addr);
+	printf(")\n");
+	printf("  按键代码 (Command) : " C_CYAN "0x%02X" C_RESET "  (", cmd);
+	print_bin8(cmd);
+	printf(")\n\n");
+	printf(C_YELLOW "  👉 你按下的按键是: " C_BOLD "0x%02X" C_RESET "\n", cmd);
+	printf(C_GREEN
+	           "======================================================" C_RESET "\n");
+	putchar('\a');
+	fflush(stdout);
+}
+static void print_raw_frame(Frame *f) {
+	printf("\n" C_YELLOW
+	           "------------------------------------------------------\n"
+	           "  ⚠ 收到一帧非 NEC 协议信号（共 %d 个事件）\n"
+	           "------------------------------------------------------" C_RESET "\n",
+	           f->count);
+	int show = f->count < 12 ? f->count : 12;
+	for (int i = 0; i < show; i++) {
+		printf("    %2d. %-5s  %6u us\n", i + 1,
+		               f->is_pulse[i] ? "脉冲" : "间隔", f->dur[i]);
+	}
+	if (f->count > show)
+	        printf("    ... 还有 %d 个（已省略）\n", f->count - show);
+	printf(C_YELLOW
+	           "------------------------------------------------------" C_RESET "\n");
+}
+/* 统一的帧处理入口 */
+static void process_frame(Frame *f, int *total_keys) {
+	if (f->count < 66) return;
+	/* 事件太少，不像一帧完整数据 */
+	uint8_t addr, cmd;
+	if (decode_nec(f, &addr, &cmd)) {
+		print_nec_result(addr, cmd);
+		(*total_keys)++;
+	} else {
+		print_raw_frame(f);
+	}
+}
+int main(void) {
+	int fd = open("/dev/lirc0", O_RDONLY);
+	if (fd < 0) {
+		perror("打开 /dev/lirc0 失败");
+		return EXIT_FAILURE;
+	}
+	struct sigaction sa;
+	sa.sa_handler = handle_sigint;
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = 0;
+	/* 不自动重启被信号打断的系统调用 */
+	sigaction(SIGINT, &sa, NULL);
+	printf(C_CYAN
+	           "======================================================\n"
+	           "     Orange Pi Prime 红外遥控器智能分析器\n"
+	           "======================================================" C_RESET "\n\n");
+	printf("  " C_BOLD "使用方法：" C_RESET "\n");
+	printf("    1. 将遥控器对准板载红外接收头\n");
+	printf("    2. 按一下遥控器上任意按键\n");
+	printf("    3. 屏幕会自动显示按键代码\n\n");
+	printf("  按 " C_RED "Ctrl+C" C_RESET " 退出\n\n");
+	Frame frame = {
+		.count = 0
+	}
+	;
+	uint32_t buf[256];
+	int total_keys = 0;
+	while (running) {
+		ssize_t n = read(fd, buf, sizeof(buf));
+		if (n < 0) {
+			if (errno == EINTR) {
+				if (!running) break;
+				/* ← 新增这行，立刻退出 */
+				continue;
+			}
+			perror("read");
+			break;
+		}
+		int count = (int)(n / sizeof(uint32_t));
+		for (int i = 0; i < count; i++) {
+			uint32_t packet = buf[i];
+			uint32_t type   = packet & 0xFF000000;
+			uint32_t dur    = packet & 0x00FFFFFF;
+			/* ① 帧结束信号 */
+			if (type == LIRC_MODE2_TIMEOUT) {
+				process_frame(&frame, &total_keys);
+				frame.count = 0;
+				continue;
+			}
+			/* ② 超长事件（>100ms）—— sunxi-ir 的空闲幽灵事件
+             *    视为帧边界，丢弃并把之后的数据对齐到 frame[0] */
+			if (dur > MAX_EVENT_US) {
+				process_frame(&frame, &total_keys);
+				frame.count = 0;
+				continue;
+			}
+			/* ③ 新引导码：若已积累完整帧，先处理掉 */
+			if (type == LIRC_MODE2_PULSE && near(dur, 9000, 25)
+			                && frame.count >= 66) {
+				process_frame(&frame, &total_keys);
+				frame.count = 0;
+			}
+			/* ④ 正常收集 */
+			if (frame.count < MAX_FRAME) {
+				frame.dur[frame.count]      = dur;
+				frame.is_pulse[frame.count] = (type == LIRC_MODE2_PULSE) ? 1 : 0;
+				frame.count++;
+			}
+		}
+	}
+	close(fd);
+	printf("\n已退出。本次共识别 " C_GREEN "%d" C_RESET " 个按键。\n", total_keys);
+	return EXIT_SUCCESS;
+}
+
+================================================ 红外遥控器智能分析器 ============== end
+
+
+nano ir_analyzer_lirc.c
+gcc -O2 -o ir_analyzer_lirc ir_analyzer_lirc.c
+./ir_analyzer_lirc
+
+
+
+
+
+===============启用 Mic1 录音通路===========
+1. 打开 Mic1 的录音捕获开关
+amixer -c 0 cset numid=18 on
+
+2. 调高 Mic1 的增益（Boost）
+H3 Codec 的 Mic1 Boost Volume（numid=8）控制麦克风前置放大，建议先设为中等偏上的值（例如 50，范围通常是 0-100，具体以 amixer 提示为准）：
+amixer -c 0 cset numid=8 50
+
+3.验证设置是否生效
+执行以下命令，确认 Mic1 Capture Switch 的值已变为 on：
+amixer -c 0 cget numid=18
+如果输出包含 values=on，说明开关已成功打开。然后再次进行录音测试：
+arecord -D plughw:0,0 -f S16_LE -r 16000 -c 1 -d 3 -t wav /tmp/test.wav
+
+4.最后一步：保存设置
+所有开关和音量调整完成后，执行一次 alsactl store，确保重启后设置不会丢失：
+alsactl store
+
+5.先确认刚才录的文件有没有数据
+执行：
+ls -lh /tmp/test.wav
+正常 3 秒、16kHz、16bit 单声道的 WAV 文件大小应该是 约 96KB（96044 字节左右）。
+6.可以尝试播放听听：
+aplay -D plughw:0,0 /tmp/test.wav
+
+nano audio_server.c
+
+================完整代码：audio_server.c=========== begin =========
+
+/*
+ * Orange Pi Prime 按需录音 + Web 播放/删除服务器
+ *
+ * 编译: gcc -O2 -o audio_server audio_server.c
+ * 运行: ./audio_server
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <time.h>
+#include <signal.h>
+
+#define PORT        8080
+#define PARENT_DIR  "/root/myprogram/recordings"
+#define RECORD_DIR  "/root/myprogram/recordings/tmp"
+#define RECORD_SEC  5
+#define MAX_FILES   256
+
+static volatile sig_atomic_t running = 1;
+
+static void handle_sigint(int sig) {
+    (void)sig;
+    running = 0;
+}
+
+static void ensure_record_dir(void) {
+    mkdir(PARENT_DIR, 0755);
+    mkdir(RECORD_DIR, 0755);
+}
+
+static void send_html_header(int fd) {
+    const char *h =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/html; charset=utf-8\r\n"
+        "Connection: close\r\n\r\n";
+    send(fd, h, strlen(h), 0);
+}
+
+static void send_redirect(int fd) {
+    const char *h =
+        "HTTP/1.1 303 See Other\r\n"
+        "Location: /\r\n"
+        "Connection: close\r\n\r\n";
+    send(fd, h, strlen(h), 0);
+}
+
+static void send_wav_header(int fd, long size) {
+    char h[256];
+    snprintf(h, sizeof(h),
+             "HTTP/1.1 200 OK\r\n"
+             "Content-Type: audio/wav\r\n"
+             "Content-Length: %ld\r\n"
+             "Accept-Ranges: bytes\r\n"
+             "Connection: close\r\n\r\n", size);
+    send(fd, h, strlen(h), 0);
+}
+
+static void send_page_css(int fd) {
+    dprintf(fd,
+        "<style>"
+        "body{font-family:sans-serif;margin:2em;background:#fafafa;color:#333;}"
+        "h1{color:#222;}"
+        ".file-row{display:flex;align-items:center;gap:8px;margin:6px 0;}"
+        "a.file{flex:1;display:block;padding:10px 14px;background:#fff;"
+        "border:1px solid #ddd;text-decoration:none;color:#0366d6;"
+        "border-radius:6px;}"
+        "a.file:hover{background:#eef6ff;border-color:#0366d6;}"
+        ".del-btn{padding:10px 14px;background:#fff;border:1px solid #e53935;"
+        "color:#e53935;border-radius:6px;cursor:pointer;font-size:0.95em;}"
+        ".del-btn:hover{background:#ffebee;}"
+        ".del-btn:disabled{opacity:0.5;cursor:not-allowed;}"
+        "button.btn{display:inline-block;padding:14px 28px;margin:10px 0;"
+        "background:#e53935;color:#fff;font-size:1.2em;font-weight:bold;"
+        "border:none;cursor:pointer;border-radius:8px;"
+        "box-shadow:0 2px 6px rgba(0,0,0,0.2);transition:background 0.2s;}"
+        "button.btn:hover:not(:disabled){background:#c62828;}"
+        "button.btn:disabled,button.btn.recording{background:#888;"
+        "cursor:not-allowed;box-shadow:none;animation:pulse 1s infinite;}"
+        "@keyframes pulse{0%%{opacity:1;}50%%{opacity:0.6;}100%%{opacity:1;}}"
+        "a.back{display:inline-block;padding:10px 20px;margin-top:16px;"
+        "background:#eee;color:#333;text-decoration:none;border-radius:6px;}"
+        "a.back:hover{background:#ddd;}"
+        ".meta{color:#888;font-size:0.9em;}"
+        ".result-box{background:#e8f5e9;border:1px solid #81c784;"
+        "padding:14px 18px;border-radius:8px;margin:14px 0;}"
+        "audio{width:100%%;max-width:520px;margin:12px 0;}"
+        "</style>");
+}
+
+static int cmp_desc(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sb, sa);
+}
+
+static int is_valid_wav_name(const char *filename) {
+    if (!filename || strlen(filename) == 0 || strlen(filename) > 255) return 0;
+    if (strstr(filename, "..") || strchr(filename, '/') ||
+        strchr(filename, '\\')) return 0;
+    size_t len = strlen(filename);
+    if (len < 4 || strcmp(filename + len - 4, ".wav") != 0) return 0;
+    return 1;
+}
+
+static int record_new_file(char *out_name, size_t out_len) {
+    ensure_record_dir();
+
+    time_t t = time(NULL);
+    struct tm tm_val;
+    localtime_r(&t, &tm_val);
+
+    char ts[32];
+    strftime(ts, sizeof(ts), "%Y%m%d_%H%M%S", &tm_val);
+
+    snprintf(out_name, out_len, "rec_%s.wav", ts);
+
+    char path[512];
+    int plen = snprintf(path, sizeof(path), "%s/%s", RECORD_DIR, out_name);
+    if (plen < 0 || plen >= (int)sizeof(path)) return -1;
+
+    char cmd[2048];
+    int clen = snprintf(cmd, sizeof(cmd),
+             "arecord -q -D plughw:0,0 -f S16_LE -r 16000 -c 1 -d %d -t wav '%s'",
+             RECORD_SEC, path);
+    if (clen < 0 || clen >= (int)sizeof(cmd)) return -1;
+
+    printf("[录音] 开始录制 %d 秒 -> %s\n", RECORD_SEC, path);
+    fflush(stdout);
+
+    int rc = system(cmd);
+    if (rc != 0) {
+        fprintf(stderr, "[错误] arecord 执行失败，返回值 %d\n", rc);
+        return -1;
+    }
+
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size <= 44) {
+        fprintf(stderr, "[错误] 录音文件无效: %s\n", path);
+        return -1;
+    }
+
+    printf("[录音] 完成，文件大小 %ld 字节\n", (long)st.st_size);
+    fflush(stdout);
+    return 0;
+}
+
+static int delete_record_file(const char *filename) {
+    if (!is_valid_wav_name(filename)) return -1;
+
+    char path[512];
+    int plen = snprintf(path, sizeof(path), "%s/%s", RECORD_DIR, filename);
+    if (plen < 0 || plen >= (int)sizeof(path)) return -1;
+
+    if (unlink(path) != 0) {
+        fprintf(stderr, "[错误] 删除文件失败: %s (%s)\n", path, strerror(errno));
+        fflush(stderr);
+        return -1;
+    }
+
+    printf("[删除] %s\n", path);
+    fflush(stdout);
+    return 0;
+}
+
+static void send_home_page(int fd) {
+    DIR *dir = opendir(RECORD_DIR);
+    char *files[MAX_FILES];
+    int count = 0;
+
+    if (dir) {
+        struct dirent *entry;
+        while ((entry = readdir(dir)) != NULL && count < MAX_FILES) {
+            if (entry->d_name[0] == '.') continue;
+            if (!is_valid_wav_name(entry->d_name)) continue;
+            files[count] = strdup(entry->d_name);
+            if (files[count]) count++;
+        }
+        closedir(dir);
+    }
+
+    if (count > 1) qsort(files, count, sizeof(char *), cmp_desc);
+
+    send_html_header(fd);
+    dprintf(fd,
+        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+        "<title>Orange Pi 录音控制台</title>");
+    send_page_css(fd);
+    dprintf(fd,
+        "</head><body>"
+        "<h1>🎤 Orange Pi Prime 录音控制台</h1>"
+        "<p class='meta'>点击下方按钮开始录音，每次录制 %d 秒 · 目录: %s</p>"
+        "<button id='recBtn' class='btn' onclick='startRecord()'>"
+        "🔴 开始录音（%d秒）</button>"
+        "<div id='recResult' class='result-box' style='display:none;'>"
+        "<h2>✅ 刚刚录制的声音</h2>"
+        "<p id='recFile' class='meta'></p>"
+        "<audio id='recAudio' controls></audio>"
+        "</div>"
+        "<hr>"
+        "<h2>已采集的录音</h2>"
+        "<div id='fileList'>", RECORD_SEC, RECORD_DIR, RECORD_SEC);
+
+    if (count == 0) {
+        dprintf(fd, "<p id='emptyMsg' class='meta'>"
+                    "还没有录音文件，点击上方按钮录制第一条。</p>");
+    } else {
+        for (int i = 0; i < count; i++) {
+            dprintf(fd,
+                "<div class='file-row'>"
+                "<a class='file' href='/%s'>▶ %s</a>"
+                "<button class='del-btn' onclick=\"deleteFile('%s', this)\">"
+                "🗑 删除</button>"
+                "</div>",
+                files[i], files[i], files[i]);
+        }
+    }
+
+    dprintf(fd,
+        "</div>"
+        "<script>"
+        "let isRecording = false;"
+        "async function startRecord() {"
+        "  if (isRecording) return;"
+        "  isRecording = true;"
+        "  const btn = document.getElementById('recBtn');"
+        "  btn.disabled = true;"
+        "  btn.classList.add('recording');"
+        "  let remain = %d;"
+        "  btn.textContent = '⏳ 正在录音... ' + remain + ' 秒';"
+        "  const timer = setInterval(() => {"
+        "    remain--;"
+        "    if (remain > 0) {"
+        "      btn.textContent = '⏳ 正在录音... ' + remain + ' 秒';"
+        "    } else {"
+        "      btn.textContent = '⏳ 正在保存录音...';"
+        "      clearInterval(timer);"
+        "    }"
+        "  }, 1000);"
+        "  try {"
+        "    const resp = await fetch('/record?ajax=1');"
+        "    clearInterval(timer);"
+        "    const text = (await resp.text()).trim();"
+        "    if (!resp.ok || !text.startsWith('OK ')) {"
+        "      throw new Error('录音失败');"
+        "    }"
+        "    const filename = text.substring(3).trim();"
+        "    const resDiv = document.getElementById('recResult');"
+        "    document.getElementById('recFile').textContent = '文件：' + filename;"
+        "    const audio = document.getElementById('recAudio');"
+        "    audio.src = '/' + filename;"
+        "    resDiv.style.display = 'block';"
+        "    audio.play().catch(() => {});"
+        "    const empty = document.getElementById('emptyMsg');"
+        "    if (empty) empty.remove();"
+        "    const list = document.getElementById('fileList');"
+        "    const row = document.createElement('div');"
+        "    row.className = 'file-row';"
+        "    const a = document.createElement('a');"
+        "    a.className = 'file';"
+        "    a.href = '/' + filename;"
+        "    a.textContent = '▶ ' + filename;"
+        "    const del = document.createElement('button');"
+        "    del.className = 'del-btn';"
+        "    del.textContent = '🗑 删除';"
+        "    del.onclick = () => deleteFile(filename, del);"
+        "    row.appendChild(a);"
+        "    row.appendChild(del);"
+        "    list.prepend(row);"
+        "  } catch (e) {"
+        "    alert('录音失败，请检查麦克风或查看开发板终端报错。');"
+        "  } finally {"
+        "    clearInterval(timer);"
+        "    isRecording = false;"
+        "    btn.disabled = false;"
+        "    btn.classList.remove('recording');"
+        "    btn.textContent = '🔴 开始录音（%d秒）';"
+        "  }"
+        "}"
+        "async function deleteFile(filename, btn) {"
+        "  if (!confirm('确定要删除 ' + filename + ' 吗？删除后无法恢复。')) return;"
+        "  btn.disabled = true;"
+        "  btn.textContent = '删除中...';"
+        "  try {"
+        "    const resp = await fetch('/delete?file=' + encodeURIComponent(filename) + '&ajax=1');"
+        "    const text = (await resp.text()).trim();"
+        "    if (!resp.ok || !text.startsWith('OK')) {"
+        "      throw new Error(text || '删除失败');"
+        "    }"
+        "    const row = btn.closest('.file-row');"
+        "    if (row) row.remove();"
+        "    const audio = document.getElementById('recAudio');"
+        "    if (audio && audio.src.endsWith('/' + filename)) {"
+        "      audio.pause();"
+        "      audio.removeAttribute('src');"
+        "      audio.load();"
+        "      document.getElementById('recResult').style.display = 'none';"
+        "    }"
+        "    const list = document.getElementById('fileList');"
+        "    if (list && list.children.length === 0) {"
+        "      const empty = document.createElement('p');"
+        "      empty.id = 'emptyMsg';"
+        "      empty.className = 'meta';"
+        "      empty.textContent = '还没有录音文件，点击上方按钮录制第一条。';"
+        "      list.appendChild(empty);"
+        "    }"
+        "  } catch (e) {"
+        "    alert('删除失败: ' + e.message);"
+        "    btn.disabled = false;"
+        "    btn.textContent = '🗑 删除';"
+        "  }"
+        "}"
+        "</script>"
+        "</body></html>", RECORD_SEC, RECORD_SEC);
+
+    for (int i = 0; i < count; i++) free(files[i]);
+}
+
+static void handle_record_request(int fd, int is_ajax) {
+    char new_name[256];
+    int rc = record_new_file(new_name, sizeof(new_name));
+
+    if (is_ajax) {
+        if (rc == 0) {
+            char body[320];
+            int blen = snprintf(body, sizeof(body), "OK %s\n", new_name);
+            char h[256];
+            snprintf(h, sizeof(h),
+                     "HTTP/1.1 200 OK\r\n"
+                     "Content-Type: text/plain; charset=utf-8\r\n"
+                     "Content-Length: %d\r\n"
+                     "Connection: close\r\n\r\n", blen);
+            send(fd, h, strlen(h), 0);
+            send(fd, body, blen, 0);
+        } else {
+            const char *body = "ERR\n";
+            char h[256];
+            snprintf(h, sizeof(h),
+                     "HTTP/1.1 500 Internal Server Error\r\n"
+                     "Content-Type: text/plain; charset=utf-8\r\n"
+                     "Content-Length: %zu\r\n"
+                     "Connection: close\r\n\r\n", strlen(body));
+            send(fd, h, strlen(h), 0);
+            send(fd, body, strlen(body), 0);
+        }
+        return;
+    }
+
+    send_html_header(fd);
+    if (rc != 0) {
+        dprintf(fd,
+            "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+            "<title>录音失败</title>");
+        send_page_css(fd);
+        dprintf(fd,
+            "</head><body>"
+            "<h1>❌ 录音失败</h1>"
+            "<p>请检查麦克风是否接好、声卡是否被占用，或查看开发板终端报错。</p>"
+            "<a class='back' href='/'>返回</a>"
+            "</body></html>");
+        return;
+    }
+
+    dprintf(fd,
+        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+        "<title>录音完成</title>");
+    send_page_css(fd);
+    dprintf(fd,
+        "</head><body>"
+        "<h1>✅ 录音完成</h1>"
+        "<p>文件：%s</p>"
+        "<audio controls src='/%s'></audio>"
+        "<br>"
+        "<a class='back' href='/'>返回列表</a>"
+        "</body></html>", new_name, new_name);
+}
+
+static void handle_delete_request(int fd, const char *query, int is_ajax) {
+    char filename[256] = {0};
+
+    if (query) {
+        const char *fparam = strstr(query, "file=");
+        if (fparam) {
+            fparam += 5;   /* 跳过 "file=" */
+            size_t i = 0;
+            while (fparam[i] && fparam[i] != '&' && i < sizeof(filename) - 1) {
+                filename[i] = fparam[i];
+                i++;
+            }
+            filename[i] = '\0';
+        }
+    }
+
+    int rc = delete_record_file(filename);
+
+    if (is_ajax) {
+        if (rc == 0) {
+            const char *body = "OK\n";
+            char h[256];
+            snprintf(h, sizeof(h),
+                     "HTTP/1.1 200 OK\r\n"
+                     "Content-Type: text/plain; charset=utf-8\r\n"
+                     "Content-Length: %zu\r\n"
+                     "Connection: close\r\n\r\n", strlen(body));
+            send(fd, h, strlen(h), 0);
+            send(fd, body, strlen(body), 0);
+        } else {
+            const char *body = "ERR delete failed\n";
+            char h[256];
+            snprintf(h, sizeof(h),
+                     "HTTP/1.1 400 Bad Request\r\n"
+                     "Content-Type: text/plain; charset=utf-8\r\n"
+                     "Content-Length: %zu\r\n"
+                     "Connection: close\r\n\r\n", strlen(body));
+            send(fd, h, strlen(h), 0);
+            send(fd, body, strlen(body), 0);
+        }
+    } else {
+        send_redirect(fd);
+    }
+}
+
+static void send_wav_file(int fd, const char *filename) {
+    if (!is_valid_wav_name(filename)) {
+        send_html_header(fd);
+        dprintf(fd, "<h1>非法文件名</h1>");
+        return;
+    }
+
+    char path[512];
+    int path_len = snprintf(path, sizeof(path), "%s/%s", RECORD_DIR, filename);
+    if (path_len < 0 || path_len >= (int)sizeof(path)) {
+        send_html_header(fd);
+        dprintf(fd, "<h1>路径过长</h1>");
+        return;
+    }
+
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        send_html_header(fd);
+        dprintf(fd, "<h1>文件不存在: %s</h1>", filename);
+        return;
+    }
+
+    fseek(fp, 0, SEEK_END);
+    long size = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+
+    send_wav_header(fd, size);
+
+    char buf[4096];
+    size_t bytes_read;
+    while ((bytes_read = fread(buf, 1, sizeof(buf), fp)) > 0) {
+        ssize_t sent = send(fd, buf, bytes_read, 0);
+        if (sent <= 0) break;
+    }
+    fclose(fp);
+}
+
+static void handle_client(int fd) {
+    char req[2048];
+    ssize_t n = recv(fd, req, sizeof(req) - 1, 0);
+    if (n <= 0) return;
+    req[n] = '\0';
+
+    char method[16] = {0};
+    char path[512] = {0};
+    if (sscanf(req, "%15s %511s", method, path) != 2) return;
+
+    int is_ajax = 0;
+    char *query = NULL;
+    char *q = strchr(path, '?');
+    if (q) {
+        *q = '\0';
+        query = q + 1;
+        if (strstr(query, "ajax=1") != NULL) is_ajax = 1;
+    }
+
+    if (strcmp(method, "GET") != 0) {
+        send_html_header(fd);
+        dprintf(fd, "<h1>Method Not Allowed</h1>");
+        return;
+    }
+
+    if (strcmp(path, "/") == 0) {
+        send_home_page(fd);
+    } else if (strcmp(path, "/record") == 0) {
+        handle_record_request(fd, is_ajax);
+    } else if (strcmp(path, "/delete") == 0) {
+        handle_delete_request(fd, query, is_ajax);
+    } else if (strcmp(path, "/favicon.ico") == 0) {
+        return;
+    } else {
+        send_wav_file(fd, path + 1);
+    }
+}
+
+int main(void) {
+    struct sigaction sa;
+    sa.sa_handler = handle_sigint;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
+    signal(SIGPIPE, SIG_IGN);
+    ensure_record_dir();
+
+    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (server_fd < 0) { perror("socket"); return 1; }
+
+    int opt = 1;
+    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(PORT);
+
+    if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        perror("bind");
+        close(server_fd);
+        return 1;
+    }
+    if (listen(server_fd, 8) < 0) {
+        perror("listen");
+        close(server_fd);
+        return 1;
+    }
+
+    printf("🎤 按需录音服务器已启动（支持录音/播放/删除）\n");
+    printf("📁 录音目录: %s\n", RECORD_DIR);
+    printf("🌐 监听端口: %d\n", PORT);
+    printf("   浏览器访问: http://<开发板IP>:%d\n", PORT);
+    printf("   按 Ctrl+C 停止\n\n");
+    fflush(stdout);
+
+    while (running) {
+        struct sockaddr_in cli;
+        socklen_t cli_len = sizeof(cli);
+        int client_fd = accept(server_fd, (struct sockaddr *)&cli, &cli_len);
+        if (client_fd < 0) {
+            if (errno == EINTR) {
+                if (!running) break;
+                continue;
+            }
+            perror("accept");
+            continue;
+        }
+        handle_client(client_fd);
+        close(client_fd);
+    }
+
+    close(server_fd);
+    printf("\n已停止。\n");
+    return 0;
+}
+
+
+================完整代码：audio_server.c=========== end =========
+
+
+gcc -O2 -o audio_server audio_server.c
+./audio_server
