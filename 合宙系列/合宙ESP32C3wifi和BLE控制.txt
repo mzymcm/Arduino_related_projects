@@ -1,0 +1,747 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Preferences.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+
+#define SERVICE_UUID "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
+#define CHAR_UUID    "beb5483e-36e1-4688-b7f5-ea07361b26a8"
+
+const char INDEX_HTML[] PROGMEM = R"HTML(
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MZY 配置中心</title>
+<style>
+:root{--bg:#0b1220;--card:#131c2e;--text:#e5edf8;--muted:#8ea0b8;--pri:#3b82f6;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444;}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:14px;}
+h1{font-size:18px;margin:0 0 12px;display:flex;align-items:center;justify-content:space-between}
+.badge{font-size:12px;padding:3px 8px;border-radius:999px;background:#1e293b;color:var(--muted)}
+.tabs{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
+.tab{padding:8px 12px;border-radius:8px;background:#172033;color:var(--muted);cursor:pointer;border:1px solid transparent;user-select:none}
+.tab.active{background:var(--pri);color:#fff}
+.card{background:var(--card);border-radius:12px;padding:14px;margin-bottom:12px;border:1px solid #1e293b}
+h2{font-size:15px;margin:0 0 10px;color:#cfe0ff}
+label{display:block;margin:8px 0 4px;color:var(--muted);font-size:12px}
+input[type=text],input[type=password],input[type=number],select{width:100%;padding:9px 10px;border-radius:8px;border:1px solid #263248;background:#0f172a;color:var(--text);font-size:14px;outline:none}
+input:focus,select:focus{border-color:var(--pri)}
+.row{display:flex;gap:10px;flex-wrap:wrap}
+.row>div{flex:1;min-width:120px}
+.switch{display:flex;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid #1e293b;margin-bottom:6px}
+.switch input{width:18px;height:18px;accent-color:var(--pri)}
+.btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+button{padding:9px 14px;border-radius:8px;border:none;cursor:pointer;font-size:14px;font-weight:500;background:var(--pri);color:#fff}
+button.secondary{background:#243047;color:var(--text)}
+button.danger{background:var(--err);color:#fff}
+button.ok{background:var(--ok);color:#052e16}
+button:disabled{opacity:.5;cursor:not-allowed}
+.stat-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.stat{background:#0f172a;border-radius:8px;padding:8px 10px;border:1px solid #1e293b}
+.stat .k{color:var(--muted);font-size:11px}
+.stat .v{font-size:15px;font-weight:600;margin-top:2px;word-break:break-all}
+.hint{font-size:12px;color:var(--muted);line-height:1.5;margin-top:6px}
+.rx-box{padding:9px 10px;border-radius:8px;border:1px solid #263248;background:#0f172a;min-height:40px;word-break:break-all;white-space:pre-wrap;}
+.toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:#1e293b;color:#fff;padding:10px 16px;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.4);opacity:0;transition:.2s;pointer-events:none;z-index:99;max-width:90%}
+.toast.show{opacity:1}
+.toast.err{background:#7f1d1d}
+.toast.ok{background:#14532d}
+.hidden{display:none}
+</style>
+</head>
+<body>
+<h1>MZY 配置中心 <span class="badge" id="apBadge">--</span></h1>
+
+<div class="tabs">
+  <div class="tab active" data-tab="status">状态总览</div>
+  <div class="tab" data-tab="wifi">Wi-Fi / AP</div>
+  <div class="tab" data-tab="ble">蓝牙 BLE</div>
+  <div class="tab" data-tab="sys">系统</div>
+</div>
+
+<div id="tab-status">
+  <div class="card">
+    <h2>实时状态</h2>
+    <div class="stat-grid">
+      <div class="stat"><div class="k">AP 状态</div><div class="v" id="s-ap">--</div></div>
+      <div class="stat"><div class="k">AP 客户端</div><div class="v" id="s-clients">--</div></div>
+      <div class="stat"><div class="k">AP IP</div><div class="v" id="s-apip">--</div></div>
+      <div class="stat"><div class="k">STA 状态</div><div class="v" id="s-sta">--</div></div>
+      <div class="stat"><div class="k">STA IP</div><div class="v" id="s-staip">--</div></div>
+      <div class="stat"><div class="k">BLE</div><div class="v" id="s-ble">--</div></div>
+      <div class="stat"><div class="k">运行时间</div><div class="v" id="s-uptime">--</div></div>
+      <div class="stat"><div class="k">可用内存</div><div class="v" id="s-heap">--</div></div>
+    </div>
+    <div class="btns"><button type="button" class="secondary" onclick="loadStatus()">刷新状态</button></div>
+  </div>
+</div>
+
+<div id="tab-wifi" class="hidden">
+  <div class="card">
+    <h2>Wi-Fi AP 热点配置</h2>
+    <div class="switch"><span>启用 AP 模式</span><input type="checkbox" id="ap_enabled" checked></div>
+    <label>AP 名称 (SSID)</label>
+    <input type="text" id="ap_ssid" maxlength="32" placeholder="MZY-Config">
+    <label>AP 密码（8~63 位，留空为开放热点）</label>
+    <input type="text" id="ap_pass" maxlength="63" placeholder="留空则无密码">
+    <div class="row">
+      <div><label>信道 (1-13)</label><input type="number" id="ap_channel" min="1" max="13" value="6"></div>
+      <div><label>最大连接数 (1-8)</label><input type="number" id="ap_max_conn" min="1" max="8" value="4"></div>
+    </div>
+    <div class="switch" style="margin-top:8px"><span>隐藏 SSID</span><input type="checkbox" id="ap_hidden"></div>
+    <div class="hint">修改 SSID/密码/信道后设备会重启，原有 AP 连接将断开，请重新连接新热点并访问 http://192.168.4.1。<br>若同时启用 STA 并连接成功，ESP32 的 AP 信道会自动跟随路由器信道。</div>
+  </div>
+
+  <div class="card">
+    <h2>STA 连接路由器（可选，作为备用入口）</h2>
+    <div class="switch"><span>启用 STA 连接</span><input type="checkbox" id="sta_enabled"></div>
+    <label>路由器 SSID</label>
+    <input type="text" id="sta_ssid" maxlength="32" placeholder="你的 WiFi 名称">
+    <label>路由器密码</label>
+    <input type="text" id="sta_pass" maxlength="63" placeholder="你的 WiFi 密码">
+    <div class="hint">AP 和 STA 不能同时关闭，至少保留一个管理入口。</div>
+    <div class="btns"><button type="button" onclick="saveConfig()">保存并重启</button></div>
+  </div>
+</div>
+
+<div id="tab-ble" class="hidden">
+  <div class="card">
+    <h2>蓝牙 BLE 配置（ESP32-C3 仅支持 BLE）</h2>
+    <div class="switch"><span>启用 BLE</span><input type="checkbox" id="ble_enabled" checked></div>
+    <label>BLE 设备名称</label>
+    <input type="text" id="ble_name" maxlength="26" placeholder="MZY-BLE">
+    <label>广播间隔 (ms, 20~10000)</label>
+    <input type="number" id="ble_adv_interval" min="20" max="10000" value="100">
+    <div class="switch" style="margin-top:8px"><span>启用 BLE 广播</span><input type="checkbox" id="ble_adv_enabled" checked></div>
+    <div class="hint">GATT Service: 4fafc201-1fb5-459e-8fcc-c5c9c331914b<br>Characteristic: beb5483e-36e1-4688-b7f5-ea07361b26a8<br>支持读、写（含无响应写）、通知。</div>
+    <div class="btns"><button type="button" onclick="saveConfig()">保存并重启</button></div>
+  </div>
+
+  <div class="card">
+    <h2>BLE 接收消息</h2>
+    <div class="stat-grid">
+      <div class="stat"><div class="k">接收次数</div><div class="v" id="ble-rx-count">0</div></div>
+      <div class="stat"><div class="k">最后接收时间</div><div class="v" id="ble-rx-time">--</div></div>
+    </div>
+    <label>最后收到的内容</label>
+    <div class="rx-box" id="ble-rx-msg">--</div>
+    <div class="hint">用手机 nRF Connect / LightBlue 连接后，向上面 Characteristic 写入文本；这里和串口会显示收到的内容。</div>
+  </div>
+
+  <div class="card">
+    <h2>BLE 测试通知（ESP32 -> 客户端）</h2>
+    <label>发送内容</label>
+    <input type="text" id="ble_msg" maxlength="30" value="Hello MZY">
+    <div class="btns"><button type="button" class="ok" onclick="sendBleTest()">发送 BLE 通知</button></div>
+    <div class="hint">客户端需先订阅该 Characteristic 的通知（Notify）。</div>
+  </div>
+</div>
+
+<div id="tab-sys" class="hidden">
+  <div class="card">
+    <h2>系统工具</h2>
+    <div class="btns">
+      <button type="button" onclick="saveConfig()">保存全部设置并重启</button>
+      <button type="button" class="secondary" onclick="rebootDevice()">立即重启</button>
+      <button type="button" class="danger" onclick="resetDefaults()">恢复默认设置</button>
+    </div>
+    <div class="hint" style="margin-top:12px">“保存全部设置”会先校验并写入 Flash，2 秒后自动重启。若修改了 AP 名称/密码，请用新参数重新连接热点。</div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+function q(id){return document.getElementById(id);}
+let statusLoaded = false;
+
+function showTab(name){
+  document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('active', t.dataset.tab===name));
+  ['status','wifi','ble','sys'].forEach(t=>q('tab-'+t).classList.toggle('hidden', t!==name));
+}
+document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>showTab(t.dataset.tab));
+
+function toast(msg, type){
+  const el=q('toast');
+  el.textContent=msg;
+  el.className='toast show '+(type||'');
+  clearTimeout(el._t);
+  el._t=setTimeout(()=>el.classList.remove('show'), 3500);
+}
+
+function fmtUptime(sec){
+  if(sec<60) return sec+'秒';
+  if(sec<3600) return Math.floor(sec/60)+'分'+(sec%60)+'秒';
+  return Math.floor(sec/3600)+'时'+Math.floor((sec%3600)/60)+'分';
+}
+
+async function loadStatus(){
+  try{
+    const r = await fetch('/api/status');
+    if(!r.ok) throw new Error('status');
+    const s = await r.json();
+
+    q('apBadge').textContent = s.ap_enabled ? ('AP: ' + (s.ap_ip||'--')) : (s.sta_connected ? ('STA: '+s.sta_ip) : '未联网');
+    q('s-ap').textContent = s.ap_enabled ? ('开启 / ' + (s.ap_ssid||'')) : '关闭';
+    q('s-clients').textContent = s.ap_clients || 0;
+    q('s-apip').textContent = s.ap_ip || '--';
+    q('s-sta').textContent = s.sta_enabled ? (s.sta_connected ? ('已连接 ' + s.sta_ssid) : '未连接') : '关闭';
+    q('s-staip').textContent = s.sta_ip || '--';
+    q('s-ble').textContent = s.ble_enabled ? (s.ble_connected ? '已连接客户端' : '广播中 / 未连接') : '关闭';
+    q('s-uptime').textContent = fmtUptime(s.uptime||0);
+    q('s-heap').textContent = ((s.free_heap||0)/1024).toFixed(1) + ' KB';
+
+    q('ble-rx-count').textContent = s.ble_rx_count || 0;
+    if(s.ble_last_rx && s.ble_last_rx.length > 0){
+      q('ble-rx-msg').textContent = s.ble_last_rx;
+    }else{
+      q('ble-rx-msg').textContent = '--';
+    }
+    if(s.ble_last_rx_time && s.ble_last_rx_time > 0){
+      q('ble-rx-time').textContent = '设备运行 ' + s.ble_last_rx_time + ' 秒时';
+    }else{
+      q('ble-rx-time').textContent = '--';
+    }
+
+    if(!statusLoaded){
+      statusLoaded = true;
+      q('ap_enabled').checked = !!s.ap_enabled;
+      q('ap_ssid').value = s.ap_ssid || '';
+      q('ap_pass').value = s.ap_pass || '';
+      q('ap_channel').value = s.ap_channel || 6;
+      q('ap_max_conn').value = s.ap_max_conn || 4;
+      q('ap_hidden').checked = !!s.ap_hidden;
+
+      q('sta_enabled').checked = !!s.sta_enabled;
+      q('sta_ssid').value = s.sta_ssid || '';
+      q('sta_pass').value = s.sta_pass || '';
+
+      q('ble_enabled').checked = !!s.ble_enabled;
+      q('ble_name').value = s.ble_name || 'MZY-BLE';
+      q('ble_adv_interval').value = s.ble_adv_interval || 100;
+      q('ble_adv_enabled').checked = !!s.ble_adv_enabled;
+    }
+  }catch(e){
+    q('apBadge').textContent='连接断开';
+  }
+}
+
+function collectConfig(){
+  return new URLSearchParams({
+    ap_enabled: q('ap_enabled').checked ? '1':'0',
+    ap_ssid: q('ap_ssid').value.trim(),
+    ap_pass: q('ap_pass').value,
+    ap_channel: q('ap_channel').value,
+    ap_max_conn: q('ap_max_conn').value,
+    ap_hidden: q('ap_hidden').checked ? '1':'0',
+    sta_enabled: q('sta_enabled').checked ? '1':'0',
+    sta_ssid: q('sta_ssid').value.trim(),
+    sta_pass: q('sta_pass').value,
+    ble_enabled: q('ble_enabled').checked ? '1':'0',
+    ble_name: q('ble_name').value.trim(),
+    ble_adv_interval: q('ble_adv_interval').value,
+    ble_adv_enabled: q('ble_adv_enabled').checked ? '1':'0'
+  });
+}
+
+async function saveConfig(){
+  const apEn = q('ap_enabled').checked;
+  const staEn = q('sta_enabled').checked;
+  if(!apEn && !staEn){ toast('AP 和 STA 不能同时关闭','err'); return; }
+
+  const ssid = q('ap_ssid').value.trim();
+  if(apEn && ssid.length<1){ toast('AP SSID 不能为空','err'); return; }
+  const pass = q('ap_pass').value;
+  if(pass.length>0 && (pass.length<8 || pass.length>63)){ toast('AP 密码必须为 8~63 位，或留空','err'); return; }
+
+  if(staEn && q('sta_ssid').value.trim().length<1){ toast('启用 STA 时路由器 SSID 不能为空','err'); return; }
+
+  const bleEn = q('ble_enabled').checked;
+  const bleName = q('ble_name').value.trim();
+  if(bleEn && (bleName.length<1 || bleName.length>26)){ toast('BLE 名称需为 1~26 字节','err'); return; }
+
+  const advInt = parseInt(q('ble_adv_interval').value, 10);
+  if(isNaN(advInt) || advInt<20 || advInt>10000){ toast('BLE 广播间隔应为 20~10000 ms','err'); return; }
+
+  try{
+    toast('正在保存...');
+    const r = await fetch('/api/config', {
+      method:'POST',
+      headers:{'Content-Type':'application/x-www-form-urlencoded'},
+      body: collectConfig()
+    });
+    const j = await r.json();
+    if(j.ok){ toast(j.msg || '保存成功，即将重启','ok'); }
+    else{ toast(j.msg || '保存失败','err'); }
+  }catch(e){
+    toast('请求失败，设备可能正在重启','err');
+  }
+}
+
+async function sendBleTest(){
+  const msg = q('ble_msg').value || 'Hello';
+  try{
+    const r = await fetch('/api/ble_test', {
+      method:'POST',
+      headers:{'Content-Type':'application/x-www-form-urlencoded'},
+      body: new URLSearchParams({msg})
+    });
+    const j = await r.json();
+    toast(j.msg || (j.ok?'已发送':'发送失败'), j.ok?'ok':'err');
+  }catch(e){
+    toast('发送失败','err');
+  }
+}
+
+async function rebootDevice(){
+  if(!confirm('确定立即重启设备？')) return;
+  try{
+    await fetch('/api/reboot', {method:'POST'});
+    toast('设备将在 1 秒后重启','ok');
+  }catch(e){
+    toast('请求已发送，设备重启中');
+  }
+}
+
+async function resetDefaults(){
+  if(!confirm('确定恢复出厂默认设置并重启？')) return;
+  try{
+    await fetch('/api/reset', {method:'POST'});
+    toast('已恢复默认，设备即将重启','ok');
+  }catch(e){
+    toast('请求已发送，设备重启中');
+  }
+}
+
+window.onload = () => {
+  loadStatus();
+  setInterval(loadStatus, 3000);
+};
+</script>
+</body>
+</html>
+)HTML";
+
+WebServer server(80);
+Preferences prefs;
+
+bool apEnabled = true;
+String apSsid = "MZY-Config";
+String apPass = "12345678";
+uint8_t apChannel = 6;
+uint8_t apMaxConn = 4;
+bool apHidden = false;
+
+bool staEnabled = false;
+String staSsid = "";
+String staPass = "";
+
+bool bleEnabled = true;
+String bleName = "MZY-BLE";
+uint16_t bleAdvInterval = 100;
+bool bleAdvEnabled = true;
+
+BLEServer* pServer = nullptr;
+BLECharacteristic* pChar = nullptr;
+bool bleConnected = false;
+
+String bleLastRx = "";
+unsigned long bleRxCount = 0;
+unsigned long bleLastRxUptime = 0;
+
+bool rebootPending = false;
+unsigned long rebootAt = 0;
+
+// STA 状态追踪
+bool staWasConnected = false;
+
+// ===== BLE 连接/断开回调 =====
+class MyServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer* pS) override {
+    handleBleConnect();
+  }
+
+  void onConnect(BLEServer* pS, ble_gap_conn_desc* desc) override {
+    handleBleConnect();
+  }
+
+  void onDisconnect(BLEServer* pS) override {
+    handleBleDisconnect();
+  }
+
+  void onDisconnect(BLEServer* pS, ble_gap_conn_desc* desc) override {
+    handleBleDisconnect();
+  }
+
+private:
+  void handleBleConnect() {
+    bleConnected = true;
+    Serial.println("[BLE] 客户端已连接");
+  }
+
+  void handleBleDisconnect() {
+    bleConnected = false;
+    Serial.println("[BLE] 客户端断开");
+    if (bleEnabled && bleAdvEnabled) {
+      BLEDevice::startAdvertising();
+    }
+  }
+};
+
+// ===== BLE 写入回调 =====
+class MyCharCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* pCh) {
+    handleBleWrite(pCh);
+  }
+
+  void onWrite(BLECharacteristic* pCh, ble_gap_conn_desc* desc) {
+    handleBleWrite(pCh);
+  }
+
+private:
+  void handleBleWrite(BLECharacteristic* pCh) {
+    if (pCh == nullptr) return;
+
+    uint8_t* data = pCh->getData();
+    size_t len = pCh->getLength();
+
+    String val;
+    for (size_t i = 0; i < len; i++) {
+      val += (char)data[i];
+    }
+
+    bleLastRx = val;
+    bleRxCount++;
+    bleLastRxUptime = millis() / 1000;
+
+    Serial.print("[BLE RX] ");
+    Serial.println(val);
+  }
+};
+
+String jsonEscape(const String& s) {
+  String out;
+  out.reserve(s.length() + 8);
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    switch (c) {
+      case '"':  out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if ((unsigned char)c >= 0x20) out += c;
+        break;
+    }
+  }
+  return out;
+}
+
+void scheduleReboot(unsigned long delayMs) {
+  rebootPending = true;
+  rebootAt = millis() + delayMs;
+}
+
+void loadPrefs() {
+  prefs.begin("cfg", true);
+  apEnabled = prefs.getBool("ap_en", true);
+  apSsid = prefs.getString("ap_ssid", "MZY-Config");
+  apPass = prefs.getString("ap_pass", "12345678");
+  apChannel = prefs.getUChar("ap_ch", 6);
+  apMaxConn = prefs.getUChar("ap_maxc", 4);
+  apHidden = prefs.getBool("ap_hid", false);
+
+  staEnabled = prefs.getBool("sta_en", false);
+  staSsid = prefs.getString("sta_ssid", "");
+  staPass = prefs.getString("sta_pass", "");
+
+  bleEnabled = prefs.getBool("ble_en", true);
+  bleName = prefs.getString("ble_name", "MZY-BLE");
+  bleAdvInterval = prefs.getUShort("ble_adv", 100);
+  bleAdvEnabled = prefs.getBool("ble_adve", true);
+  prefs.end();
+}
+
+void setupWiFi() {
+  if (apEnabled && staEnabled) WiFi.mode(WIFI_AP_STA);
+  else if (apEnabled) WiFi.mode(WIFI_AP);
+  else if (staEnabled) WiFi.mode(WIFI_STA);
+  else { WiFi.mode(WIFI_AP); apEnabled = true; }
+
+  WiFi.setSleep(false);
+
+  if (apEnabled) {
+    IPAddress ip(192, 168, 4, 1);
+    IPAddress gw(192, 168, 4, 1);
+    IPAddress sn(255, 255, 255, 0);
+    WiFi.softAPConfig(ip, gw, sn);
+    bool ok = WiFi.softAP(apSsid.c_str(),
+                          apPass.length() ? apPass.c_str() : nullptr,
+                          apChannel,
+                          apHidden ? 1 : 0,
+                          apMaxConn);
+    Serial.print("[WiFi] AP ");
+    Serial.print(ok ? "成功" : "失败");
+    Serial.print(" SSID=");
+    Serial.print(apSsid);
+    Serial.print(" IP=");
+    Serial.println(WiFi.softAPIP());
+  }
+
+  if (staEnabled && staSsid.length() > 0) {
+    Serial.print("[WiFi] 正在连接 STA: ");
+    Serial.println(staSsid);
+    if (staPass.length() > 0) WiFi.begin(staSsid.c_str(), staPass.c_str());
+    else WiFi.begin(staSsid.c_str());
+  }
+}
+
+void setupBLE() {
+  if (!bleEnabled) {
+    Serial.println("[BLE] 未启用");
+    return;
+  }
+
+  BLEDevice::init(bleName.c_str());
+  pServer = BLEDevice::createServer();
+  pServer->setCallbacks(new MyServerCallbacks());
+
+  BLEService* pService = pServer->createService(SERVICE_UUID);
+  pChar = pService->createCharacteristic(
+    CHAR_UUID,
+    BLECharacteristic::PROPERTY_READ |
+    BLECharacteristic::PROPERTY_WRITE |
+    BLECharacteristic::PROPERTY_WRITE_NR |
+    BLECharacteristic::PROPERTY_NOTIFY
+  );
+
+  pChar->setCallbacks(new MyCharCallbacks());
+  pChar->setValue("MZY Ready");
+  pService->start();
+
+  if (bleAdvEnabled) {
+    BLEAdvertising* pAdv = BLEDevice::getAdvertising();
+    pAdv->addServiceUUID(SERVICE_UUID);
+    pAdv->setScanResponse(true);
+    uint16_t units = (uint16_t)((uint32_t)bleAdvInterval * 16 / 10);
+    if (units < 32) units = 32;
+    if (units > 16384) units = 16384;
+    pAdv->setMinInterval(units);
+    pAdv->setMaxInterval(units);
+    pAdv->start();
+  }
+  Serial.print("[BLE] 启动成功，名称=");
+  Serial.println(bleName);
+}
+
+void handleRoot() {
+  server.send(200, "text/html", INDEX_HTML);
+}
+
+void sendErr(const String& msg) {
+  String r = String("{\"ok\":false,\"msg\":\"") + jsonEscape(msg) + "\"}";
+  server.send(400, "application/json", r);
+}
+
+void handleStatus() {
+  bool staConn = (WiFi.status() == WL_CONNECTED);
+  String staIp = staConn ? WiFi.localIP().toString() : String("");
+  String apIp = apEnabled ? WiFi.softAPIP().toString() : String("");
+  int clients = apEnabled ? WiFi.softAPgetStationNum() : 0;
+
+  String j = "{";
+  j += "\"ap_enabled\":";        j += (apEnabled ? "true" : "false"); j += ",";
+  j += "\"ap_ssid\":\"";         j += jsonEscape(apSsid); j += "\",";
+  j += "\"ap_pass\":\"";         j += jsonEscape(apPass); j += "\",";
+  j += "\"ap_channel\":";        j += String(apChannel); j += ",";
+  j += "\"ap_max_conn\":";       j += String(apMaxConn); j += ",";
+  j += "\"ap_hidden\":";         j += (apHidden ? "true" : "false"); j += ",";
+  j += "\"ap_ip\":\"";           j += apIp; j += "\",";
+  j += "\"ap_clients\":";        j += String(clients); j += ",";
+  j += "\"sta_enabled\":";       j += (staEnabled ? "true" : "false"); j += ",";
+  j += "\"sta_ssid\":\"";        j += jsonEscape(staSsid); j += "\",";
+  j += "\"sta_pass\":\"";        j += jsonEscape(staPass); j += "\",";
+  j += "\"sta_connected\":";     j += (staConn ? "true" : "false"); j += ",";
+  j += "\"sta_ip\":\"";          j += staIp; j += "\",";
+  j += "\"ble_enabled\":";       j += (bleEnabled ? "true" : "false"); j += ",";
+  j += "\"ble_name\":\"";        j += jsonEscape(bleName); j += "\",";
+  j += "\"ble_adv_interval\":";  j += String(bleAdvInterval); j += ",";
+  j += "\"ble_adv_enabled\":";   j += (bleAdvEnabled ? "true" : "false"); j += ",";
+  j += "\"ble_connected\":";     j += (bleConnected ? "true" : "false"); j += ",";
+
+  j += "\"ble_rx_count\":";      j += String(bleRxCount); j += ",";
+  j += "\"ble_last_rx\":\"";     j += jsonEscape(bleLastRx); j += "\",";
+  j += "\"ble_last_rx_time\":";  j += String(bleLastRxUptime); j += ",";
+
+  j += "\"uptime\":";            j += String(millis() / 1000); j += ",";
+  j += "\"free_heap\":";         j += String(ESP.getFreeHeap());
+  j += "}";
+  server.send(200, "application/json", j);
+}
+
+void handleConfig() {
+  bool nApEn = server.arg("ap_enabled") == "1";
+  String nApSsid = server.arg("ap_ssid");
+  String nApPass = server.arg("ap_pass");
+  int nApCh = server.arg("ap_channel").toInt();
+  int nApMax = server.arg("ap_max_conn").toInt();
+  bool nApHid = server.arg("ap_hidden") == "1";
+
+  bool nStaEn = server.arg("sta_enabled") == "1";
+  String nStaSsid = server.arg("sta_ssid");
+  String nStaPass = server.arg("sta_pass");
+
+  bool nBleEn = server.arg("ble_enabled") == "1";
+  String nBleName = server.arg("ble_name");
+  int nBleInt = server.arg("ble_adv_interval").toInt();
+  bool nBleAdv = server.arg("ble_adv_enabled") == "1";
+
+  if (!nApEn && !nStaEn) { sendErr("AP 和 STA 不能同时关闭"); return; }
+  if (nApEn) {
+    if (nApSsid.length() < 1 || nApSsid.length() > 32) { sendErr("AP SSID 长度需为 1~32 字节"); return; }
+    if (nApPass.length() > 0 && (nApPass.length() < 8 || nApPass.length() > 63)) { sendErr("AP 密码需为 8~63 位或留空"); return; }
+    if (nApCh < 1) nApCh = 1;
+    if (nApCh > 13) nApCh = 13;
+    if (nApMax < 1) nApMax = 1;
+    if (nApMax > 8) nApMax = 8;
+  }
+  if (nStaEn) {
+    if (nStaSsid.length() < 1 || nStaSsid.length() > 32) { sendErr("STA SSID 不能为空"); return; }
+    if (nStaPass.length() > 0 && nStaPass.length() < 8) { sendErr("STA 密码需为 8~63 位或留空"); return; }
+  }
+  if (nBleEn) {
+    if (nBleName.length() < 1 || nBleName.length() > 26) { sendErr("BLE 名称需为 1~26 字节"); return; }
+    if (nBleInt < 20) nBleInt = 20;
+    if (nBleInt > 10000) nBleInt = 10000;
+  }
+
+  prefs.begin("cfg", false);
+  prefs.putBool("ap_en", nApEn);
+  prefs.putString("ap_ssid", nApSsid);
+  prefs.putString("ap_pass", nApPass);
+  prefs.putUChar("ap_ch", nApCh);
+  prefs.putUChar("ap_maxc", nApMax);
+  prefs.putBool("ap_hid", nApHid);
+  prefs.putBool("sta_en", nStaEn);
+  prefs.putString("sta_ssid", nStaSsid);
+  prefs.putString("sta_pass", nStaPass);
+  prefs.putBool("ble_en", nBleEn);
+  prefs.putString("ble_name", nBleName);
+  prefs.putUShort("ble_adv", (uint16_t)nBleInt);
+  prefs.putBool("ble_adve", nBleAdv);
+  prefs.end();
+
+  scheduleReboot(2000);
+  server.send(200, "application/json", "{\"ok\":true,\"reboot\":true,\"msg\":\"保存成功，2 秒后重启并应用新设置\"}");
+}
+
+void handleBleTest() {
+  if (!bleEnabled) { server.send(200, "application/json", "{\"ok\":false,\"msg\":\"BLE 未启用\"}"); return; }
+  if (!bleConnected || pChar == nullptr) { server.send(200, "application/json", "{\"ok\":false,\"msg\":\"当前没有 BLE 客户端连接\"}"); return; }
+  String msg = server.arg("msg");
+  if (msg.length() == 0) msg = "Hello MZY";
+  if (msg.length() > 30) msg = msg.substring(0, 30);
+  pChar->setValue(msg.c_str());
+  pChar->notify();
+  delay(10);
+  String resp = String("{\"ok\":true,\"msg\":\"已发送通知: ") + jsonEscape(msg) + "\"}";
+  server.send(200, "application/json", resp);
+}
+
+void handleReboot() {
+  scheduleReboot(1000);
+  server.send(200, "application/json", "{\"ok\":true,\"msg\":\"设备将在 1 秒后重启\"}");
+}
+
+void handleReset() {
+  prefs.begin("cfg", false);
+  prefs.clear();
+  prefs.end();
+  scheduleReboot(2000);
+  server.send(200, "application/json", "{\"ok\":true,\"msg\":\"已恢复默认设置，2 秒后重启\"}");
+}
+
+void setupWebServer() {
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/api/status", HTTP_GET, handleStatus);
+  server.on("/api/config", HTTP_POST, handleConfig);
+  server.on("/api/ble_test", HTTP_POST, handleBleTest);
+  server.on("/api/reboot", HTTP_POST, handleReboot);
+  server.on("/api/reset", HTTP_POST, handleReset);
+  server.onNotFound([]() {
+    if (server.uri().startsWith("/api/")) {
+      server.send(404, "application/json", "{\"ok\":false,\"msg\":\"not found\"}");
+    } else {
+      String ip = apEnabled ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
+      server.sendHeader("Location", "http://" + ip + "/", true);
+      server.send(302, "text/plain", "");
+    }
+  });
+  server.begin();
+  Serial.println("[Web] 服务已启动");
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+  Serial.println("\n=== MZY Web 配置中心 (AP/STA + BLE) ===");
+  loadPrefs();
+  setupWiFi();
+  setupBLE();
+  setupWebServer();
+
+  if (apEnabled) {
+    Serial.println("----------------------------------------");
+    Serial.print("连接热点: ");
+    Serial.println(apSsid);
+    Serial.print("热点密码: ");
+    if (apPass.length() == 0) Serial.println("<开放>");
+    else Serial.println(apPass);
+    Serial.print("浏览器打开: http://");
+    Serial.println(WiFi.softAPIP());
+    Serial.println("----------------------------------------");
+  }
+}
+
+void loop() {
+  server.handleClient();
+
+  // ===== STA 状态打印 + 自动重连 =====
+  static unsigned long lastStaRetry = 0;
+
+  if (staEnabled) {
+    if (WiFi.status() == WL_CONNECTED) {
+      if (!staWasConnected) {
+        staWasConnected = true;
+        Serial.print("[WiFi] STA 已连接，SSID=");
+        Serial.print(staSsid);
+        Serial.print(" IP=");
+        Serial.println(WiFi.localIP());
+      }
+    } else {
+      if (staWasConnected) {
+        staWasConnected = false;
+        Serial.println("[WiFi] STA 连接断开");
+      }
+
+      if (millis() - lastStaRetry > 15000) {
+        lastStaRetry = millis();
+        Serial.print("[WiFi] STA 重连中: ");
+        Serial.println(staSsid);
+        if (staPass.length() > 0) WiFi.begin(staSsid.c_str(), staPass.c_str());
+        else WiFi.begin(staSsid.c_str());
+      }
+    }
+  }
+
+  if (rebootPending && (long)(millis() - rebootAt) >= 0) {
+    rebootPending = false;
+    delay(100);
+    ESP.restart();
+  }
+  delay(2);
+}
