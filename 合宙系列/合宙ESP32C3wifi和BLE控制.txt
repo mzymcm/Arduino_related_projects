@@ -8,6 +8,10 @@
 #define SERVICE_UUID "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
 #define CHAR_UUID    "beb5483e-36e1-4688-b7f5-ea07361b26a8"
 
+// ===== 板载 LED 引脚 =====
+#define LED_STA_PIN 12
+#define LED_BLE_PIN 13
+
 const char INDEX_HTML[] PROGMEM = R"HTML(
 <!DOCTYPE html>
 <html lang="zh-CN">
@@ -355,7 +359,6 @@ unsigned long bleLastRxUptime = 0;
 bool rebootPending = false;
 unsigned long rebootAt = 0;
 
-// STA 状态追踪
 bool staWasConnected = false;
 
 // ===== BLE 连接/断开回调 =====
@@ -685,7 +688,21 @@ void setupWebServer() {
   Serial.println("[Web] 服务已启动");
 }
 
+void updateLEDs() {
+  bool staOk = staEnabled && (WiFi.status() == WL_CONNECTED);
+  bool bleOk = bleEnabled && bleConnected;
+
+  digitalWrite(LED_STA_PIN, staOk ? HIGH : LOW);
+  digitalWrite(LED_BLE_PIN, bleOk ? HIGH : LOW);
+}
+
 void setup() {
+  // LED 初始化
+  pinMode(LED_STA_PIN, OUTPUT);
+  pinMode(LED_BLE_PIN, OUTPUT);
+  digitalWrite(LED_STA_PIN, LOW);
+  digitalWrite(LED_BLE_PIN, LOW);
+
   Serial.begin(115200);
   delay(500);
   Serial.println("\n=== MZY Web 配置中心 (AP/STA + BLE) ===");
@@ -710,7 +727,6 @@ void setup() {
 void loop() {
   server.handleClient();
 
-  // ===== STA 状态打印 + 自动重连 =====
   static unsigned long lastStaRetry = 0;
 
   if (staEnabled) {
@@ -737,6 +753,9 @@ void loop() {
       }
     }
   }
+
+  // 实时更新两个板载 LED
+  updateLEDs();
 
   if (rebootPending && (long)(millis() - rebootAt) >= 0) {
     rebootPending = false;
