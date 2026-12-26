@@ -1,0 +1,898 @@
+cd /tmp
+# 下载 @xterm/xterm 的 tarball
+curl -fLo xterm.tgz "https://registry.npmmirror.com/@xterm/xterm/-/xterm-5.5.0.tgz"
+# 下载 @xterm/addon-fit 的 tarball
+curl -fLo addon-fit.tgz "https://registry.npmmirror.com/@xterm/addon-fit/-/addon-fit-0.10.0.tgz"
+
+# 解压
+tar -xzf xterm.tgz
+tar -xzf addon-fit.tgz
+
+# 拷贝文件
+cp package/lib/xterm.js       /root/blkdm/web_assets/
+cp package/css/xterm.css      /root/blkdm/web_assets/
+cp package/lib/addon-fit.js   /root/blkdm/web_assets/  # 注意：这里可能解压后是两个 package 目录，请根据实际情况操作
+
+sudo pip3 install aiohttp --break-system-packages
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+BLE 命令服务端 + Web 终端（完整版，本地静态资源）
+
+- BLE: 命令执行，结果通知分包回传
+- Web: 浏览器打开 http://<IP>:9999/ 得到交互式 shell
+- 前端 xterm.js 从 /static/ 本地加载，不依赖外网
+  （/root/blkdm/web_assets/ 下需有 xterm.js / xterm.css / addon-fit.js）
+"""
+
+import asyncio
+import fcntl
+import json
+import logging
+import os
+import pty
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import termios
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from aiohttp import web, WSMsgType
+from bless import (
+    BlessServer,
+    GATTCharacteristicProperties,
+    GATTAttributePermissions,
+)
+
+# ==================== 可配置项 ====================
+DEVICE_NAME = "NanoPi-BLE"
+
+SERVICE_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
+CHAR_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8"
+
+CHUNK = 180                # 每包字节数；客户端不支持大 MTU 时改回 20 或 100
+CHUNK_DELAY = 0.0          # 0 = 不人为限速
+SEND_YIELD_EVERY = 4       # 每 N 包让出一次事件循环
+CMD_TIMEOUT = 5
+MAX_REPLY = 4096
+END_MARK = b"\n[END]\n"
+IP_PUSH_DELAY = 0.3
+IP_URL_PORT = 7681
+REBOOT_DELAY = 3
+
+# ---- WiFi ----
+WPA_CONF = "/etc/wpa_supplicant/wpa_supplicant.conf"
+WIFI_SCAN_TIMEOUT = 25
+WIFI_CONNECT_TIMEOUT = 30
+WIFI_CACHE_TTL = 180
+
+ALLOW_ALL_COMMANDS = False
+USE_SHELL = False
+ALLOWED = (
+    "ls", "pwd", "cd", "uname", "date", "uptime", "free", "df", "ps", "whoami",
+    "id", "ip", "ifconfig", "cat", "echo", "hostname", "lsblk", "vcgencmd",
+    "showip", "showwifi", "userwifi", "reboot",
+)
+
+# ---- Web 终端 ----
+WEB_TERMINAL_PORT = 9999
+WEB_TERMINAL_SHELL = "/bin/bash"
+WEB_TERMINAL_BIND = "0.0.0.0"
+WEB_TERMINAL_MAX_SESSIONS = 5
+WEB_ASSETS_DIR = "/root/blkdm/web_assets"
+
+logger = logging.getLogger("ble-cmd")
+
+_server = None
+_loop = None
+_last_reply = b"READY"
+_persist_cwd = "/"
+
+_wifi_list = []
+_wifi_cache_ts = 0.0
+_backend_cache = ""
+
+_executor = ThreadPoolExecutor(max_workers=4)
+_char_cache = None
+_cmd_lock = None
+_ip_cache = {"ts": 0.0, "text": "", "url": ""}
+_web_sessions = 0
+
+
+# ==================== 通用小工具 ====================
+
+def _which(name):
+    p = shutil.which(name)
+    if p:
+        return p
+    for d in ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin"):
+        c = os.path.join(d, name)
+        if os.path.exists(c):
+            return c
+    return None
+
+
+def _run(argv, timeout=10):
+    try:
+        p = subprocess.run(argv, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=timeout)
+        return (p.stdout or b"").decode("utf-8", "ignore")
+    except FileNotFoundError:
+        return "[NOTFOUND] " + " ".join(argv)
+    except subprocess.TimeoutExpired:
+        return "[TIMEOUT]"
+    except Exception as e:
+        return "[ERROR] " + str(e)
+
+
+def _detect_wlan():
+    try:
+        for n in sorted(os.listdir("/sys/class/net")):
+            if n.startswith("wlan") or n.startswith("wlp"):
+                return n
+    except Exception:
+        pass
+    return "wlan0"
+
+
+WLAN_IFACE = _detect_wlan()
+
+
+# ==================== IP ====================
+
+def _is_ipv4(t):
+    p = t.split(".")
+    return len(p) == 4 and all(x.isdigit() and 0 <= int(x) <= 255 for x in p)
+
+
+def _default_route_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            return [s.getsockname()[0]]
+        finally:
+            s.close()
+    except Exception:
+        return []
+
+
+def _collect_ipv4():
+    addrs = []
+    try:
+        p = subprocess.run(["hostname", "-I"], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=3)
+        addrs = p.stdout.decode("utf-8", "ignore").split()
+    except Exception:
+        addrs = []
+    if not addrs:
+        addrs = _default_route_ip()
+    return [a for a in addrs if _is_ipv4(a)]
+
+
+def _ip_bundle():
+    now = time.time()
+    if now - _ip_cache["ts"] > 5.0:
+        a = _collect_ipv4()
+        if a:
+            _ip_cache["text"] = ", ".join(a)
+            _ip_cache["url"] = "\n".join(f"http://{x}:{IP_URL_PORT}/" for x in a)
+        else:
+            _ip_cache["text"] = _ip_cache["url"] = "未获取到 IPv4 地址"
+        _ip_cache["ts"] = now
+    return _ip_cache
+
+
+def get_ip_text():
+    return _ip_bundle()["text"]
+
+
+def get_ip_url_text():
+    return _ip_bundle()["url"]
+
+
+def get_ip_reply():
+    return f"[IP] {get_ip_text()}\n".encode()
+
+
+def get_ip_url_reply():
+    return f"[IP] {get_ip_url_text()}\n".encode()
+
+
+# ==================== WiFi 后端探测 ====================
+
+def _nmcli_manages_wlan():
+    out = _run(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "dev", "status"], timeout=6)
+    for line in out.splitlines():
+        c = [x.strip() for x in line.split(":")]
+        if len(c) >= 3 and c[0] == WLAN_IFACE and c[1] == "wifi" and c[2] and c[2] != "unmanaged":
+            return True
+    return False
+
+
+def wifi_backend():
+    global _backend_cache
+    if _backend_cache != "":
+        return _backend_cache
+    n = _which("nmcli")
+    w = _which("wpa_cli")
+    if n and _nmcli_manages_wlan():
+        _backend_cache = "nmcli"
+    elif w:
+        _backend_cache = "wpa_cli"
+    else:
+        _backend_cache = None
+    return _backend_cache
+
+
+def wifi_backend_name():
+    b = wifi_backend()
+    return {"nmcli": "NetworkManager(nmcli)",
+            "wpa_cli": "wpa_supplicant(wpa_cli)"}.get(b, "未找到 nmcli/wpa_cli")
+
+
+# ==================== WiFi 扫描 ====================
+
+def _dbm_to_quality(d):
+    try:
+        d = int(str(d).strip())
+    except Exception:
+        return 0
+    if d <= -100:
+        return 0
+    if d >= -40:
+        return 100
+    return min(100, max(0, 2 * (d + 100)))
+
+
+def _sec_from_flags(f):
+    f = (f or "").upper()
+    for k in ("WPA3", "WPA2", "WPA", "WEP"):
+        if k in f:
+            return k
+    return "OPEN"
+
+
+def _dedup_sort(nets):
+    b = {}
+    for e in nets:
+        s = e["ssid"]
+        if s not in b or e["quality"] > b[s]["quality"]:
+            b[s] = e
+    return sorted(b.values(), key=lambda x: x["quality"], reverse=True)
+
+
+def _scan_with_nmcli():
+    out = _run(["nmcli", "-t", "-f", "SSID,SIGNAL,SECURITY",
+                "dev", "wifi", "list", "--rescan", "yes"],
+               timeout=WIFI_SCAN_TIMEOUT)
+    nets = []
+    for line in out.splitlines():
+        line = line.rstrip("\r")
+        if ":" not in line:
+            continue
+        c = line.rsplit(":", 2)
+        if len(c) != 3:
+            continue
+        sr, sig, sec = c
+        ssid = sr.replace("\\:", ":").replace("\\\\", "\\").strip()
+        if not ssid:
+            continue
+        try:
+            q = int(sig.strip())
+        except Exception:
+            q = 0
+        sec = sec.strip().upper()
+        if not sec or sec in ("--", "NONE"):
+            sec = "OPEN"
+        elif "WPA3" in sec:
+            sec = "WPA3"
+        elif "WPA2" in sec:
+            sec = "WPA2"
+        elif "WPA" in sec:
+            sec = "WPA"
+        elif "WEP" in sec:
+            sec = "WEP"
+        nets.append({"ssid": ssid, "quality": q, "sec": sec})
+    return _dedup_sort(nets)
+
+
+def _scan_with_wpa_cli():
+    _run(["wpa_cli", "-i", WLAN_IFACE, "scan"], timeout=8)
+    time.sleep(4)
+    out = _run(["wpa_cli", "-i", WLAN_IFACE, "scan_results"], timeout=8)
+    nets = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        if "bssid" in line.lower() and "ssid" in line.lower():
+            continue
+        c = line.split("\t")
+        if len(c) < 5:
+            c = line.split(None, 4)
+        if len(c) < 5:
+            continue
+        _, _, sig, flags, ssid = c[:5]
+        ssid = ssid.strip()
+        if not ssid:
+            continue
+        if "[IBSS]" in flags or "P2P" in flags.upper():
+            continue
+        nets.append({"ssid": ssid, "quality": _dbm_to_quality(sig),
+                     "sec": _sec_from_flags(flags)})
+    return _dedup_sort(nets)
+
+
+def _scan_wifi():
+    b = wifi_backend()
+    if b == "nmcli":
+        return _scan_with_nmcli()
+    if b == "wpa_cli":
+        return _scan_with_wpa_cli()
+    return []
+
+
+def _format_wifi_list(nets):
+    if not nets:
+        return "[WIFI] 未扫描到网络\n".encode()
+    lines = [f"[WIFI] 共{len(nets)}个"]
+    for i, e in enumerate(nets, 1):
+        lines.append(f"{i} {e['ssid']}")
+    lines.append("userwifi 编号 密码")
+    return ("\n".join(lines) + "\n").encode()
+
+
+def handle_showwifi():
+    global _wifi_list, _wifi_cache_ts
+    if wifi_backend() is None:
+        return "[ERROR] 未找到 nmcli 或 wpa_cli\n".encode()
+    logger.info("扫描 WiFi: %s", wifi_backend_name())
+    nets = _scan_wifi()
+    _wifi_list = nets
+    _wifi_cache_ts = time.time()
+    logger.info("扫描完成: %d 个", len(nets))
+    return _format_wifi_list(nets)
+
+
+# ==================== WiFi 保存 ====================
+
+def _quoted(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _ensure_update_config():
+    try:
+        if not os.path.exists(WPA_CONF):
+            return
+        with open(WPA_CONF, "r", errors="ignore") as f:
+            content = f.read()
+        if "update_config=1" in content:
+            return
+        with open(WPA_CONF, "w") as f:
+            f.write("update_config=1\n" + content)
+        logger.info("已补写 update_config=1")
+    except Exception as e:
+        logger.warning("update_config 失败: %s", e)
+
+
+def _wait_wpa_connected(sec=15):
+    end = time.time() + sec
+    while time.time() < end:
+        st = _run(["wpa_cli", "-i", WLAN_IFACE, "status"], timeout=5)
+        if "wpa_state=COMPLETED" in st:
+            return True
+        time.sleep(1)
+    return False
+
+
+def _connect_via_nmcli(ssid, pwd):
+    argv = ["nmcli", "device", "wifi", "connect", ssid]
+    if pwd:
+        argv += ["password", pwd]
+    out = _run(argv, timeout=WIFI_CONNECT_TIMEOUT)
+    ok = "successfully" in out.lower() or "成功" in out
+    _run(["nmcli", "connection", "modify", ssid,
+          "connection.autoconnect", "yes"], timeout=10)
+    if ok:
+        return True, out.strip().splitlines()[-1] if out.strip() else "ok"
+    return False, out.strip()[-200:]
+
+
+def _connect_via_wpa_cli(ssid, pwd):
+    _ensure_update_config()
+    out = _run(["wpa_cli", "-i", WLAN_IFACE, "add_network"], timeout=8)
+    nums = [x.strip() for x in out.splitlines() if x.strip().isdigit()]
+    if not nums:
+        return False, "add_network 失败"
+    nid = nums[-1]
+    _run(["wpa_cli", "-i", WLAN_IFACE, "set_network", nid, "ssid",
+          _quoted(ssid)], timeout=8)
+    if pwd:
+        _run(["wpa_cli", "-i", WLAN_IFACE, "set_network", nid, "psk",
+              _quoted(pwd)], timeout=8)
+    else:
+        _run(["wpa_cli", "-i", WLAN_IFACE, "set_network", nid, "key_mgmt",
+              "NONE"], timeout=8)
+    _run(["wpa_cli", "-i", WLAN_IFACE, "enable_network", nid], timeout=8)
+    _run(["wpa_cli", "-i", WLAN_IFACE, "select_network", nid], timeout=8)
+    so = _run(["wpa_cli", "-i", WLAN_IFACE, "save_config"], timeout=10)
+    conn_ok = _wait_wpa_connected(15)
+    su = so.upper()
+    saved = True if "OK" in su else (
+        False if ("FAIL" in su or "ERROR" in su) else os.path.exists(WPA_CONF))
+    if conn_ok:
+        return True, "已连接"
+    if saved:
+        return True, "已写入配置，当前尚未连上"
+    return False, "save_config 失败"
+
+
+def _connect_wifi(ssid, pwd):
+    b = wifi_backend()
+    if b == "nmcli":
+        return _connect_via_nmcli(ssid, pwd)
+    if b == "wpa_cli":
+        return _connect_via_wpa_cli(ssid, pwd)
+    return False, "未找到 nmcli 或 wpa_cli"
+
+
+def handle_userwifi(arg):
+    arg = arg.strip()
+    if not arg:
+        return "用法: userwifi <编号> <密码>\n".encode()
+    if arg.split(None, 1)[0].isdigit():
+        p = arg.split(None, 1)
+        sel = p[0].strip()
+        pwd = p[1].strip() if len(p) > 1 else ""
+    else:
+        try:
+            toks = shlex.split(arg)
+        except Exception:
+            toks = arg.split()
+        if not toks:
+            return "用法: userwifi <编号> <密码>\n".encode()
+        sel = toks[0].strip()
+        pwd = toks[1].strip() if len(toks) > 1 else ""
+    if sel.isdigit():
+        idx = int(sel)
+        if not _wifi_list or (time.time() - _wifi_cache_ts) > WIFI_CACHE_TTL:
+            return "[ERROR] 编号缓存过期，先 showwifi\n".encode()
+        if idx < 1 or idx > len(_wifi_list):
+            return f"[ERROR] 范围 1-{len(_wifi_list)}\n".encode()
+        entry = _wifi_list[idx - 1]
+    else:
+        entry = {"ssid": sel, "sec": "", "quality": 0}
+    ssid = entry["ssid"]
+    sec = entry.get("sec", "")
+    if sec in ("WPA", "WPA2", "WPA3", "WEP") and not pwd:
+        return f"[ERROR] {ssid} 需要密码\n".encode()
+    ok, detail = _connect_wifi(ssid, pwd)
+    if ok:
+        return f"[OK] {ssid}\nIP: {get_ip_text()}\n".encode()
+    return f"[ERROR] {detail}\n".encode()
+
+
+# ==================== 重启 ====================
+
+def _do_reboot():
+    time.sleep(REBOOT_DELAY)
+    se = _which("sync")
+    if se:
+        try:
+            subprocess.run([se], timeout=10)
+        except Exception:
+            pass
+    for name, argv in (("systemctl", ["systemctl", "reboot"]),
+                       ("reboot", ["reboot"])):
+        exe = _which(name)
+        if not exe:
+            continue
+        try:
+            subprocess.run([exe] + argv[1:], timeout=15)
+            return
+        except Exception as e:
+            logger.error("reboot 失败: %s", e)
+
+
+def handle_reboot():
+    threading.Thread(target=_do_reboot, daemon=True).start()
+    return f"[OK] {REBOOT_DELAY}秒后重启\n".encode()
+
+
+# ==================== 命令 ====================
+
+def is_allowed(cmd):
+    if ALLOW_ALL_COMMANDS:
+        return True
+    p = cmd.split()
+    return bool(p) and p[0] in ALLOWED
+
+
+def _mask_cmd(cmd):
+    p = cmd.split(None, 2)
+    if p and p[0] == "userwifi" and len(p) >= 3:
+        return f"{p[0]} {p[1]} ****"
+    return cmd
+
+
+def handle_cd(arg):
+    global _persist_cwd
+    t = arg.strip() or "/"
+    if not os.path.isabs(t):
+        t = os.path.join(_persist_cwd, t)
+    t = os.path.normpath(t)
+    if not os.path.isdir(t):
+        return f"[ERROR] 目录不存在: {t}\n".encode()
+    _persist_cwd = t
+    return f"[OK] {_persist_cwd}\n".encode()
+
+
+def execute(cmd):
+    try:
+        if USE_SHELL:
+            p = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, timeout=CMD_TIMEOUT,
+                               cwd=_persist_cwd)
+        else:
+            argv = shlex.split(cmd)
+            if not argv:
+                return b"[ERROR] empty\n"
+            p = subprocess.run(argv, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, timeout=CMD_TIMEOUT,
+                               cwd=_persist_cwd)
+        out = p.stdout or b""
+    except subprocess.TimeoutExpired:
+        out = f"[ERROR] 超时 {CMD_TIMEOUT}s\n".encode()
+    except FileNotFoundError:
+        out = b"[ERROR] not found\n"
+    except Exception as e:
+        out = f"[ERROR] {e}\n".encode()
+    if len(out) > MAX_REPLY:
+        out = out[:MAX_REPLY] + b"\n[TRUNCATED]\n"
+    return out
+
+
+# ==================== BLE 回调 ====================
+
+async def send_reply(data):
+    global _last_reply
+    _last_reply = data
+    if _server is None:
+        return
+    char = _char_cache or _server.get_characteristic(CHAR_UUID)
+    if char is None:
+        return
+    payload = data + END_MARK
+    sent = 0
+    for i in range(0, len(payload), CHUNK):
+        char.value = bytearray(payload[i:i + CHUNK])
+        _server.update_value(SERVICE_UUID, CHAR_UUID)
+        sent += 1
+        if CHUNK_DELAY > 0:
+            await asyncio.sleep(CHUNK_DELAY)
+        elif sent % SEND_YIELD_EVERY == 0:
+            await asyncio.sleep(0)
+    if CHUNK_DELAY <= 0 and sent % SEND_YIELD_EVERY != 0:
+        await asyncio.sleep(0)
+
+
+def on_read(characteristic, **kw):
+    return bytearray(_last_reply if _last_reply else b"READY")
+
+
+def on_start_notify(_ignored=None):
+    if _loop is None:
+        return
+    logger.info("订阅，推送 IP: %s", get_ip_url_text())
+
+    async def push():
+        await asyncio.sleep(IP_PUSH_DELAY)
+        await send_reply(get_ip_url_reply())
+
+    _loop.create_task(push())
+
+
+def on_stop_notify(_ignored=None):
+    logger.info("客户端断开")
+
+
+async def _do_job(cmd):
+    if not is_allowed(cmd):
+        await send_reply(f"[DENIED] {_mask_cmd(cmd)}\n".encode())
+        return
+    p = cmd.split(None, 1)
+    head = p[0]
+    arg = p[1] if len(p) > 1 else ""
+    if head == "cd":
+        out = handle_cd(arg)
+    elif head == "showip":
+        out = get_ip_reply()
+    elif head == "showwifi":
+        out = await _loop.run_in_executor(_executor, handle_showwifi)
+    elif head == "userwifi":
+        out = await _loop.run_in_executor(_executor, handle_userwifi, arg)
+    elif head == "reboot":
+        out = handle_reboot()
+    else:
+        out = await _loop.run_in_executor(_executor, execute, cmd)
+    await send_reply(out)
+
+
+async def _queued_job(cmd):
+    global _cmd_lock
+    if _cmd_lock is None:
+        _cmd_lock = asyncio.Lock()
+    async with _cmd_lock:
+        await _do_job(cmd)
+
+
+def schedule(cmd):
+    if _loop is None:
+        return
+    _loop.create_task(_queued_job(cmd))
+
+
+def on_write(characteristic, value, **kw):
+    cmd = bytes(value).decode("utf-8", "ignore").strip()
+    if not cmd:
+        return
+    logger.info("收到命令: %s", _mask_cmd(cmd))
+    schedule(cmd)
+
+
+# ==================== Web 终端 ====================
+
+WEB_TERMINAL_HTML = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>NanoPi Web Terminal</title>
+<link rel="stylesheet" href="/static/xterm.css"/>
+<style>
+html,body{margin:0;padding:0;height:100%;background:#000}
+#terminal{width:100%;height:100%}
+#status{position:fixed;top:4px;right:8px;color:#888;font:12px monospace;z-index:10}
+</style>
+</head><body>
+<div id="status">loading...</div>
+<div id="terminal"></div>
+<script src="/static/xterm.js"></script>
+<script src="/static/addon-fit.js"></script>
+<script>
+const statusEl = document.getElementById('status');
+if (typeof Terminal === 'undefined') {
+    statusEl.textContent = 'xterm.js 未加载 (/static/xterm.js 缺失或无效)';
+    statusEl.style.color = '#f55';
+} else if (typeof FitAddon === 'undefined') {
+    statusEl.textContent = 'FitAddon 未加载 (/static/addon-fit.js 缺失或无效)';
+    statusEl.style.color = '#f55';
+} else {
+    const term = new Terminal({
+        cursorBlink: true, fontSize: 14, fontFamily: 'monospace',
+        theme: { background: '#000000', foreground: '#e0e0e0' }
+    });
+    const fitAddon = new FitAddon.FitAddon();
+    term.loadAddon(fitAddon);
+    term.open(document.getElementById('terminal'));
+    fitAddon.fit();
+
+    const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    const ws = new WebSocket(proto + location.host + '/ws');
+    ws.binaryType = 'arraybuffer';
+
+    ws.onopen = () => { statusEl.textContent = 'connected'; sendResize(); };
+    ws.onclose = () => { statusEl.textContent = 'disconnected'; };
+    ws.onerror = () => { statusEl.textContent = 'error'; };
+    ws.onmessage = (ev) => {
+        if (typeof ev.data === 'string') term.write(ev.data);
+        else term.write(new Uint8Array(ev.data));
+    };
+    term.onData((d) => {
+        if (ws.readyState === WebSocket.OPEN) ws.send(d);
+    });
+    function sendResize() {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+    }
+    window.addEventListener('resize', () => { fitAddon.fit(); sendResize(); });
+    setTimeout(() => { fitAddon.fit(); sendResize(); }, 100);
+}
+</script></body></html>
+"""
+
+
+async def web_terminal_index(request):
+    return web.Response(text=WEB_TERMINAL_HTML, content_type="text/html")
+
+
+def _set_pty_size(fd, rows, cols):
+    try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    except Exception:
+        pass
+
+
+async def web_terminal_ws(request):
+    global _web_sessions
+    if _web_sessions >= WEB_TERMINAL_MAX_SESSIONS:
+        return web.Response(status=503, text="too many sessions")
+    ws = web.WebSocketResponse()
+    await ws.prepare(request)
+
+    master, slave = pty.openpty()
+    pid = os.fork()
+    if pid == 0:
+        os.close(master)
+        os.setsid()
+        os.dup2(slave, 0)
+        os.dup2(slave, 1)
+        os.dup2(slave, 2)
+        if slave > 2:
+            os.close(slave)
+        try:
+            os.execv(WEB_TERMINAL_SHELL, [WEB_TERMINAL_SHELL])
+        except Exception:
+            os._exit(1)
+
+    os.close(slave)
+    _web_sessions += 1
+    logger.info("Web 终端连接 pid=%d sessions=%d", pid, _web_sessions)
+
+    loop = asyncio.get_running_loop()
+    q = asyncio.Queue()
+    flags = fcntl.fcntl(master, fcntl.F_GETFL)
+    fcntl.fcntl(master, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+
+    def _read():
+        try:
+            data = os.read(master, 4096)
+            if data:
+                loop.create_task(q.put(data))
+            else:
+                loop.remove_reader(master)
+                loop.create_task(q.put(None))
+        except OSError:
+            loop.remove_reader(master)
+            loop.create_task(q.put(None))
+
+    loop.add_reader(master, _read)
+
+    async def _sender():
+        while True:
+            d = await q.get()
+            if d is None:
+                break
+            try:
+                await ws.send_bytes(d)
+            except Exception:
+                break
+
+    st = asyncio.create_task(_sender())
+    try:
+        async for msg in ws:
+            if msg.type == WSMsgType.TEXT:
+                try:
+                    o = json.loads(msg.data)
+                    if isinstance(o, dict) and o.get("type") == "resize":
+                        _set_pty_size(master, int(o["rows"]), int(o["cols"]))
+                        continue
+                except Exception:
+                    pass
+                os.write(master, msg.data.encode("utf-8", "ignore"))
+            elif msg.type == WSMsgType.BINARY:
+                os.write(master, msg.data)
+            elif msg.type == WSMsgType.ERROR:
+                break
+    finally:
+        loop.remove_reader(master)
+        try:
+            os.close(master)
+        except Exception:
+            pass
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+        await st
+        _web_sessions -= 1
+        logger.info("Web 终端断开 pid=%d sessions=%d", pid, _web_sessions)
+
+    return ws
+
+
+def _check_web_assets():
+    need = ["xterm.js", "xterm.css", "addon-fit.js"]
+    missing = [f for f in need
+               if not os.path.exists(os.path.join(WEB_ASSETS_DIR, f))]
+    if missing:
+        logger.warning(
+            "Web 静态资源缺失: %s —— 请放在 %s，否则页面会黑屏",
+            ", ".join(missing), WEB_ASSETS_DIR,
+        )
+        return False
+    return True
+
+
+async def start_web_terminal():
+    _check_web_assets()
+    app = web.Application()
+    app.router.add_get("/", web_terminal_index)
+    app.router.add_get("/ws", web_terminal_ws)
+    app.router.add_static("/static", WEB_ASSETS_DIR, show_index=False)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, WEB_TERMINAL_BIND, WEB_TERMINAL_PORT)
+    await site.start()
+    logger.info("Web 终端已启动: http://%s:%d/", get_ip_text(), WEB_TERMINAL_PORT)
+
+
+# ==================== 启动 ====================
+
+async def run(loop):
+    global _server, _loop, _last_reply, _char_cache, _cmd_lock
+    _loop = loop
+    _cmd_lock = asyncio.Lock()
+
+    server = BlessServer(name=DEVICE_NAME, loop=loop)
+    server.read_request_func = on_read
+    server.write_request_func = on_write
+    await server.add_new_service(SERVICE_UUID)
+    await server.add_new_characteristic(
+        SERVICE_UUID, CHAR_UUID,
+        GATTCharacteristicProperties.read
+        | GATTCharacteristicProperties.write
+        | GATTCharacteristicProperties.write_without_response
+        | GATTCharacteristicProperties.notify,
+        bytearray(get_ip_url_reply()),
+        GATTAttributePermissions.readable | GATTAttributePermissions.writeable,
+    )
+    _server = server
+    await server.start()
+    server.app.StartNotify = on_start_notify
+    server.app.StopNotify = on_stop_notify
+    _last_reply = get_ip_url_reply()
+    _char_cache = server.get_characteristic(CHAR_UUID)
+
+    await start_web_terminal()
+
+    logger.info("BLE 已启动: %s | IP %s | Web :%d",
+                DEVICE_NAME, get_ip_text(), WEB_TERMINAL_PORT)
+
+    while True:
+        await asyncio.sleep(1)
+
+
+def main():
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s [%(levelname)s] %(message)s")
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        loop.run_until_complete(run(loop))
+    except KeyboardInterrupt:
+        logger.info("已停止")
+
+
+if __name__ == "__main__":
+    main()
