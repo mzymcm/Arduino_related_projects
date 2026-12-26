@@ -1,0 +1,835 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+BLE 命令服务端（GATT Server，BlueZ D-Bus 后端）
+链路：手机 BLE 助手 --写入命令--> 本机执行 shell --> notify 分包回传结果
+
+IP 地址有三条获取途径：
+  1) 客户端订阅通知（StartNotify）的瞬间，服务端主动把本机 IP 的访问地址推给客户端。
+     BLE 的 notify 只有在客户端订阅之后才能送达，所以“连上就发”只能落在这个时机；
+     客户端只要点了“订阅 / 打开通知”，无需再发命令就能收到 [IP] http://<IP>:7681/ 访问地址。
+  2) 客户端未发任何命令时，直接读取该特征值，返回与订阅推送相同的
+     [IP] http://<IP>:7681/ 访问地址（特征值初值与最近一次结果都由它填充）。
+  3) 发送 showip 命令，随时取回本机 IP；这里保持纯 IP 格式，不带 http:// 前缀。
+
+WiFi 管理（showwifi / userwifi）：
+  showwifi       扫描周边 WiFi，按信号强弱编号列出，结果缓存一段时间。
+  userwifi N PWD 把第 N 个网络（或直接给 SSID）连同密码保存进系统配置，
+                 重启后由网络管理服务自动连接。
+  脚本自动识别板子用的是 NetworkManager(nmcli) 还是 wpa_supplicant(wpa_cli)：
+    - nmcli    ：nmcli device wifi connect 并存为连接配置，autoconnect 置 yes
+    - wpa_cli  ：add_network / set_network / enable_network / save_config 写回
+                 wpa_supplicant.conf，update_config=1 时重启会自动读回
+  两条路径都会把配置持久化到磁盘，因此 reboot 后能自动连上。
+
+重启（reboot）：
+  内部命令：先回 [OK] 确认，再由后台线程延迟 REBOOT_DELAY 秒执行 systemctl reboot。
+  回传必须先于重启完成，否则手机端还没看到确认就被链路断开。
+
+关于 cd：
+  cd 是 shell 内建命令，不是可执行程序，用 subprocess 开子进程执行它毫无意义
+  （改的是子进程的目录，子进程随即退出，父进程目录不变）。
+  因此本脚本在内部维护一个持久工作目录 _persist_cwd，cd 作为内部命令直接修改它，
+  其余命令一律以 _persist_cwd 为工作目录执行，从而实现跨命令保留目录状态。
+  showip / showwifi / userwifi 同理，都属于本脚本的内部命令。
+
+用法：
+  sudo python3 ble_cmd_server.py
+依赖：
+  sudo apt install -y python3-pip python3-dbus python3-gi bluez
+  sudo pip3 install bless --break-system-packages
+
+
+sudo nano /etc/systemd/system/nanopi-ble.service
+
+[Unit]
+Description=NanoPi BLE Command Server
+After=bluetooth.service
+Requires=bluetooth.service
+
+[Service]
+ExecStart=/usr/bin/python3 /root/blkdm/ble_cmd_server.py
+Restart=always
+RestartSec=5
+User=root
+
+[Install]
+WantedBy=multi-user.target
+
+sudo systemctl daemon-reload
+sudo systemctl enable nanopi-ble.service
+sudo systemctl start nanopi-ble.service
+ 
+"""
+
+import asyncio
+import logging
+import os
+import shlex
+import shutil
+import socket
+import subprocess
+import threading
+import time
+
+from bless import (
+    BlessServer,
+    GATTCharacteristicProperties,
+    GATTAttributePermissions,
+)
+
+# ==================== 可配置项 ====================
+DEVICE_NAME = "NanoPi-BLE"
+
+SERVICE_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
+CHAR_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8"
+
+CHUNK = 20            # 每个 BLE 包的最大字节数：ATT_MTU(23) - 3
+CHUNK_DELAY = 0.02    # 相邻两个通知之间的间隔（秒），太快会丢包
+CMD_TIMEOUT = 5       # 单条命令最长执行时间（秒），太长会拖死蓝牙链路
+MAX_REPLY = 4096      # 单次回传结果的最大字节数，超出部分截断
+END_MARK = b"\n[END]\n"   # 回传结束标记，手机端见到它就认为本次输出结束
+IP_PUSH_DELAY = 0.3   # 客户端订阅后，延迟多久再推 IP（秒），等订阅流程收尾
+IP_URL_PORT = 7681    # 订阅推送与默认读取时把本机 IP 组装成 http://<IP>:<端口>/ 访问地址，供客户端直接打开
+REBOOT_DELAY = 3      # reboot 命令收到后延迟多久才真正重启（秒），留出回传确认的时间
+
+# ---- WiFi 相关 ----
+WPA_CONF = "/etc/wpa_supplicant/wpa_supplicant.conf"  # wpa_supplicant 后端使用的配置文件
+WIFI_SCAN_TIMEOUT = 25      # 扫描一次 WiFi 的最长等待（秒）
+WIFI_CONNECT_TIMEOUT = 30   # 连接一次 WiFi 的最长等待（秒）
+WIFI_CACHE_TTL = 180        # showwifi 结果的有效期（秒），过期后编号失效
+
+ALLOW_ALL_COMMANDS = False   # True = 允许执行任意命令（有风险，自行决定）
+USE_SHELL = False            # True = 交给 shell 执行，可用管道；False = 拆成参数直接执行，更安全
+
+# 白名单：只允许这些命令的首词，ALLOW_ALL_COMMANDS=True 时忽略
+ALLOWED = (
+    "ls", "pwd", "cd", "uname", "date", "uptime", "free", "df", "ps", "whoami",
+    "id", "ip", "ifconfig", "cat", "echo", "hostname", "lsblk", "vcgencmd",
+    "showip",            # 内部命令：返回本机 IP，不交给子进程
+    "showwifi",          # 内部命令：扫描并列出可用 WiFi
+    "userwifi",          # 内部命令：保存指定 WiFi 的账号密码，供重启后自动连接
+    "reboot",            # 内部命令：延迟重启系统，先回确认再执行真正的重启
+)
+
+logger = logging.getLogger("ble-cmd")
+
+_server = None            # BlessServer 实例
+_loop = None              # 事件循环
+_last_reply = b"READY"    # 最近一次回传的开头，供读取该特征值时返回
+_running_task = None      # 当前正在执行的命令任务，避免并发写导致回传交错
+_persist_cwd = "/"        # 持久工作目录：cd 修改它，其余命令以它为工作目录
+
+_wifi_list = []           # 缓存最近一次 showwifi 的结果
+_wifi_cache_ts = 0.0      # 缓存时间戳，用于判断是否过期
+_backend_cache = ""       # 网络后端探测结果缓存（""=未探测，None=无可用工具）
+
+
+# ==================== 通用小工具 ====================
+
+def _which(name: str):
+    """在常见目录里查找可执行文件；PATH 不完整时也能找到。"""
+    path = shutil.which(name)
+    if path:
+        return path
+    for d in ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin"):
+        cand = os.path.join(d, name)
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+def _run(argv: list, timeout: int = 10) -> str:
+    """执行外部命令并合并 stdout/stderr 返回文本；异常统一转成可读提示。"""
+    try:
+        proc = subprocess.run(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=timeout,
+        )
+        return (proc.stdout or b"").decode("utf-8", "ignore")
+    except FileNotFoundError:
+        return "[NOTFOUND] " + " ".join(argv)
+    except subprocess.TimeoutExpired:
+        return "[TIMEOUT]"
+    except Exception as exc:                      # noqa: BLE001
+        return "[ERROR] " + str(exc)
+
+
+def _detect_wlan() -> str:
+    """自动挑选无线网卡接口名（wlan0 / wlp* 等）。"""
+    try:
+        for name in sorted(os.listdir("/sys/class/net")):
+            if name.startswith("wlan") or name.startswith("wlp"):
+                return name
+    except Exception:                              # noqa: BLE001
+        pass
+    return "wlan0"
+
+
+WLAN_IFACE = _detect_wlan()
+
+
+# ==================== IP 地址 ====================
+
+def _is_ipv4(text: str) -> bool:
+    """粗判是否为合法的点分十进制 IPv4。"""
+    parts = text.split(".")
+    if len(parts) != 4:
+        return False
+    return all(p.isdigit() and 0 <= int(p) <= 255 for p in parts)
+
+
+def _default_route_ip() -> list:
+    """借助一次不发送任何数据的 UDP connect，拿到默认出口网卡的 IPv4。"""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("8.8.8.8", 80))
+            return [sock.getsockname()[0]]
+        finally:
+            sock.close()
+    except Exception:                              # noqa: BLE001
+        return []
+
+
+def _collect_ipv4() -> list:
+    """收集本机所有 IPv4 地址：优先 hostname -I，取不到再回退默认出口网卡。"""
+    addrs = []
+    try:
+        proc = subprocess.run(
+            ["hostname", "-I"], stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=3,
+        )
+        addrs = proc.stdout.decode("utf-8", "ignore").split()
+    except Exception:                              # noqa: BLE001
+        addrs = []
+
+    if not addrs:
+        addrs = _default_route_ip()
+
+    return [a for a in addrs if _is_ipv4(a)]
+
+
+def get_ip_text() -> str:
+    """返回本机所有 IPv4 地址，逗号分隔；取不到时给一句提示，不返回空串。"""
+    addrs = _collect_ipv4()
+    if not addrs:
+        return "未获取到 IPv4 地址"
+    return ", ".join(addrs)
+
+
+def get_ip_url_text() -> str:
+    """把本机 IPv4 组装成 http://<IP>:<端口>/ 访问地址；多个地址每行一个。"""
+    addrs = _collect_ipv4()
+    if not addrs:
+        return "未获取到 IPv4 地址"
+    return "\n".join("http://%s:%d/" % (a, IP_URL_PORT) for a in addrs)
+
+
+def get_ip_reply() -> bytes:
+    """showip 命令专用：返回纯 IP，保持原有格式（不带 http:// 前缀）。"""
+    return ("[IP] %s\n" % get_ip_text()).encode("utf-8")
+
+
+def get_ip_url_reply() -> bytes:
+    """客户端未发命令时读取特征值的默认内容，以及订阅通知时主动推送的内容：
+    [IP] 标记 + http://<IP>:<端口>/ 访问地址。"""
+    return ("[IP] %s\n" % get_ip_url_text()).encode("utf-8")
+
+
+# ==================== 网络后端探测 ====================
+
+def _nmcli_manages_wlan() -> bool:
+    """判断 NetworkManager 是否真的在管理这块无线网卡（装了 nmcli 不等于在用）。"""
+    out = _run(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "dev", "status"], timeout=6)
+    for line in out.splitlines():
+        cols = [c.strip() for c in line.split(":")]
+        if len(cols) >= 3 and cols[0] == WLAN_IFACE and cols[1] == "wifi":
+            if cols[2] and cols[2] != "unmanaged":
+                return True
+    return False
+
+
+def wifi_backend():
+    """返回 "nmcli" / "wpa_cli" / None，结果只探测一次后缓存。"""
+    global _backend_cache
+    if _backend_cache != "":
+        return _backend_cache
+
+    nmcli = _which("nmcli")
+    wpa = _which("wpa_cli")
+
+    if nmcli and _nmcli_manages_wlan():
+        _backend_cache = "nmcli"
+    elif wpa:
+        _backend_cache = "wpa_cli"
+    else:
+        _backend_cache = None
+    return _backend_cache
+
+
+def wifi_backend_name() -> str:
+    """给日志用的人类可读后端名。"""
+    b = wifi_backend()
+    if b == "nmcli":
+        return "NetworkManager(nmcli)"
+    if b == "wpa_cli":
+        return "wpa_supplicant(wpa_cli)"
+    return "未找到 nmcli/wpa_cli"
+
+
+# ==================== WiFi 扫描与解析 ====================
+
+def _dbm_to_quality(dbm) -> int:
+    """把 wpa_cli 的 dBm 负值折算成 0~100 的强度百分比。"""
+    try:
+        d = int(str(dbm).strip())
+    except Exception:                              # noqa: BLE001
+        return 0
+    if d <= -100:
+        return 0
+    if d >= -40:
+        return 100
+    # 线性折算后必须钳制到 0~100，否则 -45dBm 一类会算出 110% 这种越界值
+    return min(100, max(0, 2 * (d + 100)))
+
+
+def _sec_from_flags(flags: str) -> str:
+    """从 wpa_cli 的 flags 字段判断加密方式。"""
+    f = (flags or "").upper()
+    if "WPA3" in f:
+        return "WPA3"
+    if "WPA2" in f:
+        return "WPA2"
+    if "WPA" in f:
+        return "WPA"
+    if "WEP" in f:
+        return "WEP"
+    return "OPEN"
+
+
+def _dedup_sort(nets: list) -> list:
+    """同名 AP 只留信号最强的一条，并按强度降序排列。"""
+    best = {}
+    for e in nets:
+        s = e["ssid"]
+        if s not in best or e["quality"] > best[s]["quality"]:
+            best[s] = e
+    return sorted(best.values(), key=lambda x: x["quality"], reverse=True)
+
+
+def _scan_with_nmcli() -> list:
+    """nmcli -t 输出为 SSID:SIGNAL:SECURITY，用 rsplit 兜住 SSID 内含冒号的情况。"""
+    out = _run(
+        ["nmcli", "-t", "-f", "SSID,SIGNAL,SECURITY",
+         "dev", "wifi", "list", "--rescan", "yes"],
+        timeout=WIFI_SCAN_TIMEOUT,
+    )
+    nets = []
+    for line in out.splitlines():
+        line = line.rstrip("\r")
+        if ":" not in line:
+            continue
+        cols = line.rsplit(":", 2)
+        if len(cols) != 3:
+            continue
+        ssid_raw, sig_raw, sec_raw = cols
+        ssid = ssid_raw.replace("\\:", ":").replace("\\\\", "\\").strip()
+        if not ssid:
+            continue
+        try:
+            quality = int(sig_raw.strip())
+        except Exception:                          # noqa: BLE001
+            quality = 0
+        sec = sec_raw.strip().upper()
+        if not sec or sec in ("--", "NONE"):
+            sec = "OPEN"
+        elif "WPA3" in sec:
+            sec = "WPA3"
+        elif "WPA2" in sec:
+            sec = "WPA2"
+        elif "WPA" in sec:
+            sec = "WPA"
+        elif "WEP" in sec:
+            sec = "WEP"
+        nets.append({"ssid": ssid, "quality": quality, "sec": sec})
+    return _dedup_sort(nets)
+
+
+def _scan_with_wpa_cli() -> list:
+    """先触发 scan，稍候再读 scan_results；字段用制表符分隔，SSID 允许含空格。"""
+    _run(["wpa_cli", "-i", WLAN_IFACE, "scan"], timeout=8)
+    time.sleep(4)
+    out = _run(["wpa_cli", "-i", WLAN_IFACE, "scan_results"], timeout=8)
+
+    nets = []
+    for line in out.splitlines():
+        if not line.strip() or "bssid" in line.lower() and "ssid" in line.lower():
+            continue
+        cols = line.split("\t")
+        if len(cols) < 5:
+            cols = line.split(None, 4)
+        if len(cols) < 5:
+            continue
+        _bssid, _freq, sig, flags, ssid = cols[:5]
+        ssid = ssid.strip()
+        if not ssid:
+            continue
+        if "[IBSS]" in flags or "P2P" in flags.upper():
+            continue
+        nets.append({
+            "ssid": ssid,
+            "quality": _dbm_to_quality(sig),
+            "sec": _sec_from_flags(flags),
+        })
+    return _dedup_sort(nets)
+
+
+def _scan_wifi() -> list:
+    backend = wifi_backend()
+    if backend == "nmcli":
+        return _scan_with_nmcli()
+    if backend == "wpa_cli":
+        return _scan_with_wpa_cli()
+    return []
+
+
+def _format_wifi_list(nets: list) -> bytes:
+    """把扫描结果编成带编号的文本；编号即 userwifi 的第一个参数。"""
+    if not nets:
+        return ("[WIFI] 未扫描到任何网络，请确认 %s 已启用后再试\n" % WLAN_IFACE).encode("utf-8")
+    lines = ["[WIFI] 共 %d 个网络（按信号排序）" % len(nets)]
+    for i, e in enumerate(nets, 1):
+        lines.append("%d) %s  %d%%  %s" % (i, e["ssid"], e["quality"], e["sec"]))
+    lines.append("保存并自动连接：userwifi <编号> <密码>，如 userwifi 1 12345678")
+    lines.append("开放网络可省略密码：userwifi 1")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def handle_showwifi() -> bytes:
+    """showwifi 内部命令：扫描、编号列出，并缓存结果供 userwifi 引用。"""
+    global _wifi_list, _wifi_cache_ts
+
+    if wifi_backend() is None:
+        return "[ERROR] 未找到 nmcli 或 wpa_cli，无法扫描 WiFi\n".encode("utf-8")
+
+    logger.info("开始扫描 WiFi（%s）...", wifi_backend_name())
+    nets = _scan_wifi()
+    _wifi_list = nets
+    _wifi_cache_ts = time.time()
+    logger.info("扫描完成，共 %d 个网络", len(nets))
+    return _format_wifi_list(nets)
+
+
+# ==================== WiFi 保存（持久化 + 自动连接） ====================
+
+def _quoted(s: str) -> str:
+    """给 wpa_cli set_network 用的引号包裹值，内部引号与反斜杠做转义。"""
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _ensure_update_config() -> None:
+    """wpa_cli save_config 依赖配置里的 update_config=1，缺失时补上。"""
+    try:
+        if not os.path.exists(WPA_CONF):
+            return
+        with open(WPA_CONF, "r", encoding="utf-8", errors="ignore") as fh:
+            content = fh.read()
+        if "update_config=1" in content:
+            return
+        with open(WPA_CONF, "w", encoding="utf-8") as fh:
+            fh.write("update_config=1\n" + content)
+        logger.info("已在 %s 顶部补写 update_config=1", WPA_CONF)
+    except Exception as exc:                       # noqa: BLE001
+        logger.warning("补写 update_config 失败：%s", exc)
+
+
+def _wait_wpa_connected(seconds: int = 15) -> bool:
+    """wpa_cli 后端下轮询状态，确认是否真正连上。"""
+    end = time.time() + seconds
+    while time.time() < end:
+        st = _run(["wpa_cli", "-i", WLAN_IFACE, "status"], timeout=5)
+        if "wpa_state=COMPLETED" in st:
+            return True
+        time.sleep(1)
+    return False
+
+
+def _connect_via_nmcli(ssid: str, pwd: str) -> tuple:
+    """nmcli：连接即会保存为连接配置，再把 autoconnect 打开。返回 (ok, 详情)。"""
+    argv = ["nmcli", "device", "wifi", "connect", ssid]
+    if pwd:
+        argv += ["password", pwd]
+    out = _run(argv, timeout=WIFI_CONNECT_TIMEOUT)
+    ok = ("successfully" in out.lower()) or ("已成功" in out) or ("成功" in out)
+
+    # 无论连接结果如何，只要配置存在就打开自动连接，保证重启后能连上
+    _run(["nmcli", "connection", "modify", ssid, "connection.autoconnect", "yes"], timeout=10)
+    if ok:
+        return True, out.strip().splitlines()[-1] if out.strip() else "ok"
+    return False, out.strip()[-200:]
+
+
+def _connect_via_wpa_cli(ssid: str, pwd: str) -> tuple:
+    """wpa_cli：新增 network 并写回配置文件。返回 (ok, 详情)。"""
+    _ensure_update_config()
+
+    out = _run(["wpa_cli", "-i", WLAN_IFACE, "add_network"], timeout=8)
+    nums = [ln.strip() for ln in out.splitlines() if ln.strip().isdigit()]
+    if not nums:
+        return False, "add_network 失败：" + out.strip()[-120:]
+    nid = nums[-1]
+
+    _run(["wpa_cli", "-i", WLAN_IFACE, "set_network", nid, "ssid", _quoted(ssid)], timeout=8)
+    if pwd:
+        _run(["wpa_cli", "-i", WLAN_IFACE, "set_network", nid, "psk", _quoted(pwd)], timeout=8)
+    else:
+        _run(["wpa_cli", "-i", WLAN_IFACE, "set_network", nid, "key_mgmt", "NONE"], timeout=8)
+
+    _run(["wpa_cli", "-i", WLAN_IFACE, "enable_network", nid], timeout=8)
+    _run(["wpa_cli", "-i", WLAN_IFACE, "select_network", nid], timeout=8)
+
+    # save_config 把内存里的 network 块写回 wpa_supplicant.conf，是重启后自动连的关键
+    save_out = _run(["wpa_cli", "-i", WLAN_IFACE, "save_config"], timeout=10)
+    conn_ok = _wait_wpa_connected(15)
+    save_up = save_out.upper()
+    if "OK" in save_up:
+        saved = True
+    elif "FAIL" in save_up or "ERROR" in save_up:
+        saved = False
+    else:
+        saved = os.path.exists(WPA_CONF)
+
+    if conn_ok:
+        return True, "已连接"
+    if saved:
+        return True, "已写入配置，当前尚未连上（请核对密码）"
+    return False, "save_config 失败：" + save_out.strip()[-120:]
+
+
+def _connect_wifi(ssid: str, pwd: str) -> tuple:
+    backend = wifi_backend()
+    if backend == "nmcli":
+        return _connect_via_nmcli(ssid, pwd)
+    if backend == "wpa_cli":
+        return _connect_via_wpa_cli(ssid, pwd)
+    return False, "未找到 nmcli 或 wpa_cli"
+
+
+def handle_userwifi(arg: str) -> bytes:
+    """userwifi 内部命令：userwifi <编号|SSID> <密码>，保存后重启自动连接。"""
+    arg = arg.strip()
+    if not arg:
+        return "[ERROR] 用法：userwifi <编号> <密码>，编号来自 showwifi\n".encode("utf-8")
+
+    # 解析参数：编号方式下密码允许含空格（split(None,1) 只切第一个空白）；
+    # 直接写 SSID 时用引号包裹以支持含空格的名称，如 userwifi "Office 5G" pass
+    if arg.split(None, 1)[0].isdigit():
+        parts = arg.split(None, 1)
+        sel = parts[0].strip()
+        pwd = parts[1].strip() if len(parts) > 1 else ""
+    else:
+        try:
+            toks = shlex.split(arg)
+        except ValueError:
+            toks = arg.split()
+        if not toks:
+            return "[ERROR] 用法：userwifi <编号> <密码>\n".encode("utf-8")
+        sel = toks[0].strip()
+        pwd = toks[1].strip() if len(toks) > 1 else ""
+
+    # 先按编号解析；编号缓存过期或越界就给出明确提示
+    if sel.isdigit():
+        idx = int(sel)
+        if not _wifi_list or (time.time() - _wifi_cache_ts) > WIFI_CACHE_TTL:
+            return "[ERROR] 编号缓存已过期，请先发一次 showwifi\n".encode("utf-8")
+        if idx < 1 or idx > len(_wifi_list):
+            return ("[ERROR] 编号超出范围，有效范围 1-%d\n" % len(_wifi_list)).encode("utf-8")
+        entry = _wifi_list[idx - 1]
+    else:
+        # 允许直接给 SSID（含空格的 SSID 需整体作为第一个参数传入）
+        entry = {"ssid": sel, "sec": "", "quality": 0}
+
+    ssid = entry["ssid"]
+    sec = entry.get("sec", "")
+
+    if sec in ("WPA", "WPA2", "WPA3", "WEP") and not pwd:
+        return ("[ERROR] %s 需要密码：userwifi %s <密码>\n" % (ssid, sel)).encode("utf-8")
+
+    logger.info("保存 WiFi：%s（加密 %s）", ssid, sec or "未知")
+    ok, detail = _connect_wifi(ssid, pwd)
+
+    if ok:
+        text = "[OK] 已保存 WiFi：%s\n" % ssid
+        text += "重启后由 %s 自动连接\n" % wifi_backend_name()
+        text += "当前 IP：%s\n" % get_ip_text()
+        if "尚未连上" in detail:
+            text += "（%s）\n" % detail
+        return text.encode("utf-8")
+
+    return ("[ERROR] 保存失败：%s\n" % detail).encode("utf-8")
+
+
+# ==================== 重启 ====================
+
+def _do_reboot() -> None:
+    """延迟 REBOOT_DELAY 秒后重启系统；跑在后台线程里，不阻塞蓝牙回传。"""
+    time.sleep(REBOOT_DELAY)
+
+    # 刚写入的 WiFi 配置要先落盘，避免重启过快导致配置丢失
+    sync_exe = _which("sync")
+    if sync_exe:
+        try:
+            subprocess.run([sync_exe], timeout=10)
+        except Exception:                          # noqa: BLE001
+            pass
+
+    for name, argv in (("systemctl", ["systemctl", "reboot"]),
+                       ("reboot", ["reboot"])):
+        exe = _which(name)
+        if not exe:
+            continue
+        try:
+            logger.warning("执行重启：%s", " ".join([exe] + argv[1:]))
+            subprocess.run([exe] + argv[1:], timeout=15)
+            return
+        except Exception as exc:                   # noqa: BLE001
+            logger.error("重启命令执行失败：%s", exc)
+
+    logger.error("未找到 systemctl/reboot，无法重启系统")
+
+
+def handle_reboot() -> bytes:
+    """reboot 内部命令：先回确认，再让后台线程延迟执行真正的重启。
+
+    回传必须先于重启完成，否则手机端还没看到确认，链路就先断了。
+    """
+    logger.warning("收到 reboot，%d 秒后重启系统", REBOOT_DELAY)
+    threading.Thread(target=_do_reboot, daemon=True).start()
+    text = """[OK] 设备将在 %d 秒后重启
+重启后已保存过的 WiFi 会自动连接
+本 BLE 服务需配置成 systemd 自启，才会随系统一起恢复
+""" % REBOOT_DELAY
+    return text.encode("utf-8")
+
+
+# ==================== 命令处理 ====================
+
+def is_allowed(cmd: str) -> bool:
+    """按首词判断命令是否在白名单内，与之前 C 版本的白名单逻辑一致。"""
+    if ALLOW_ALL_COMMANDS:
+        return True
+    parts = cmd.split()
+    if not parts:
+        return False
+    return parts[0] in ALLOWED
+
+
+def _mask_cmd(cmd: str) -> str:
+    """日志脱敏：userwifi 的密码不入日志。"""
+    parts = cmd.split(None, 2)
+    if parts and parts[0] == "userwifi" and len(parts) >= 3:
+        return "%s %s %s" % (parts[0], parts[1], "*" * 4)
+    return cmd
+
+
+def handle_cd(arg: str) -> bytes:
+    """cd 为 shell 内建命令，无法靠子进程改变父进程目录，
+    因此在脚本内维护 _persist_cwd，其余命令都以它作为工作目录。"""
+    global _persist_cwd
+    target = arg.strip() or "/"
+    if not os.path.isabs(target):
+        target = os.path.join(_persist_cwd, target)
+    target = os.path.normpath(target)
+    if not os.path.isdir(target):
+        return ("[ERROR] 目录不存在：%s\n" % target).encode("utf-8")
+    _persist_cwd = target
+    return ("[OK] 当前目录：%s\n" % _persist_cwd).encode("utf-8")
+
+
+def execute(cmd: str) -> bytes:
+    """执行命令并返回合并后的输出（stdout + stderr），工作目录为 _persist_cwd。"""
+    try:
+        if USE_SHELL:
+            proc = subprocess.run(
+                cmd, shell=True, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, timeout=CMD_TIMEOUT,
+                cwd=_persist_cwd,
+            )
+        else:
+            argv = shlex.split(cmd)
+            if not argv:
+                return "[ERROR] 空命令\n".encode("utf-8")
+            proc = subprocess.run(
+                argv, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, timeout=CMD_TIMEOUT,
+                cwd=_persist_cwd,
+            )
+        out = proc.stdout or b""
+    except subprocess.TimeoutExpired:
+        out = ("[ERROR] 命令超时 %d 秒\n" % CMD_TIMEOUT).encode("utf-8")
+    except FileNotFoundError:
+        out = b"[ERROR] command not found\n"
+    except Exception as exc:                      # noqa: BLE001
+        out = ("[ERROR] %s\n" % exc).encode("utf-8")
+
+    if len(out) > MAX_REPLY:
+        out = out[:MAX_REPLY] + b"\n[TRUNCATED]\n"
+    return out
+
+
+# ==================== BLE 回调 ====================
+
+async def send_reply(data: bytes) -> None:
+    """把结果按 20 字节一包通知回手机，末尾附结束标记。"""
+    global _last_reply
+    _last_reply = data
+    if _server is None:
+        return
+
+    char = _server.get_characteristic(CHAR_UUID)
+    if char is None:
+        return
+
+    payload = data + END_MARK
+    for start in range(0, len(payload), CHUNK):
+        chunk = payload[start:start + CHUNK]
+        char.value = bytearray(chunk)
+        _server.update_value(SERVICE_UUID, CHAR_UUID)
+        await asyncio.sleep(CHUNK_DELAY)
+
+
+def on_read(characteristic, **kwargs) -> bytearray:
+    """手机读取该特征值时返回最近一次结果；启动后未收到任何命令时即返回本机 IP 的访问地址。"""
+    return bytearray(_last_reply if _last_reply else b"READY")
+
+
+def on_start_notify(_ignored=None) -> None:
+    """客户端订阅通知（StartNotify）时触发。
+    此刻链路已就绪、notify 可以送达，是 BLE 侧唯一能主动推送的时机，
+    因此在这里把本机 IP 的访问地址推给客户端。"""
+    if _loop is None:
+        return
+    logger.info("客户端已订阅通知，主动推送本机 IP 访问地址：%s", get_ip_url_text())
+
+    async def push() -> None:
+        await asyncio.sleep(IP_PUSH_DELAY)
+        await send_reply(get_ip_url_reply())
+
+    _loop.create_task(push())
+
+
+def on_stop_notify(_ignored=None) -> None:
+    """客户端取消订阅（关闭通知或断开）时触发。"""
+    logger.info("客户端已取消订阅/断开，等待再次连接")
+
+
+def schedule(cmd: str) -> None:
+    """把命令交给后台任务执行，写回调本身立即返回，避免阻塞蓝牙事件循环。"""
+    global _running_task
+    if _loop is None:
+        return
+    if _running_task is not None and not _running_task.done():
+        logger.warning("上一条命令仍在执行，本次忽略：%s", _mask_cmd(cmd))
+        return
+
+    async def job() -> None:
+        if not is_allowed(cmd):
+            logger.warning("命令被拒绝：%s", _mask_cmd(cmd))
+            await send_reply(("[DENIED] " + _mask_cmd(cmd) + "\n").encode("utf-8"))
+            return
+        parts = cmd.split(None, 1)
+        head = parts[0]
+        arg = parts[1] if len(parts) > 1 else ""
+        # cd / showip / showwifi / userwifi 都是脚本内部命令，不能交给子进程
+        if head == "cd":
+            out = handle_cd(arg)
+        elif head == "showip":
+            out = get_ip_reply()
+        elif head == "showwifi":
+            out = await asyncio.to_thread(handle_showwifi)
+        elif head == "userwifi":
+            out = await asyncio.to_thread(handle_userwifi, arg)
+        elif head == "reboot":
+            out = handle_reboot()
+        else:
+            out = await asyncio.to_thread(execute, cmd)
+        await send_reply(out)
+
+    _running_task = _loop.create_task(job())
+
+
+def on_write(characteristic, value, **kwargs) -> None:
+    """手机写入命令时触发。"""
+    characteristic.value = bytearray(value)
+    cmd = bytes(value).decode("utf-8", "ignore").strip()
+    if not cmd:
+        return
+    logger.info("收到命令：%s", _mask_cmd(cmd))
+    schedule(cmd)
+
+
+# ==================== 启动 ====================
+
+async def run(loop: asyncio.AbstractEventLoop) -> None:
+    global _server, _loop, _last_reply
+
+    _loop = loop
+    server = BlessServer(name=DEVICE_NAME, loop=loop)
+    server.read_request_func = on_read
+    server.write_request_func = on_write
+
+    # 注意：bless 0.3.0 各后端的 add_new_service 只接受 uuid，
+    # primary 由注册顺序决定（第一个服务即 primary），不能传 primary=True
+    await server.add_new_service(SERVICE_UUID)
+
+    # 单特征值同时具备 read / write / write_without_response / notify，
+    # 与 ESP32 版特性一致。缺 read 会让部分手机助手只显示“读取”而不给写入入口。
+    await server.add_new_characteristic(
+        SERVICE_UUID,
+        CHAR_UUID,
+        GATTCharacteristicProperties.read
+        | GATTCharacteristicProperties.write
+        | GATTCharacteristicProperties.write_without_response
+        | GATTCharacteristicProperties.notify,
+        bytearray(get_ip_url_reply()),
+        GATTAttributePermissions.readable | GATTAttributePermissions.writeable,
+    )
+
+    _server = server
+    await server.start()
+
+    # 接管订阅/取消订阅回调：bless 默认把它们设成空函数（lambda x: None），
+    # 这里换成自己的处理，实现“客户端一订阅就推送 IP”。
+    # 必须在 start() 之后设置——server.app 是在 setup() 里异步创建的。
+    server.app.StartNotify = on_start_notify
+    server.app.StopNotify = on_stop_notify
+
+    # 未收到任何命令时，读取特征值直接返回 http://<IP>:<端口>/ 访问地址
+    _last_reply = get_ip_url_reply()
+
+    logger.info(
+        "BLE 服务已启动，设备名 %s，本机 IP %s，当前工作目录 %s，"
+        "无线网卡 %s，网络后端 %s，等待手机连接...",
+        DEVICE_NAME, get_ip_text(), _persist_cwd,
+        WLAN_IFACE, wifi_backend_name(),
+    )
+
+    while True:
+        await asyncio.sleep(1)
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
+    )
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        loop.run_until_complete(run(loop))
+    except KeyboardInterrupt:
+        logger.info("已停止")
+
+
+if __name__ == "__main__":
+    main()
