@@ -1,0 +1,1425 @@
+sudo apt install -y bluez libglib2.0-0t64 dbus python3-dbus
+sudo pip3 install bless --break-system-packages
+sudo pip3 install aiohttp --break-system-packages
+
+cd /tmp
+# 下载 @xterm/xterm 的 tarball
+curl -fLo xterm.tgz "https://registry.npmmirror.com/@xterm/xterm/-/xterm-5.5.0.tgz"
+# 下载 @xterm/addon-fit 的 tarball
+curl -fLo addon-fit.tgz "https://registry.npmmirror.com/@xterm/addon-fit/-/addon-fit-0.10.0.tgz"
+
+# 解压
+tar -xzf xterm.tgz
+tar -xzf addon-fit.tgz
+
+# 拷贝文件
+cp package/lib/xterm.js       /root/blkdm/web_assets/
+cp package/css/xterm.css      /root/blkdm/web_assets/
+cp package/lib/addon-fit.js   /root/blkdm/web_assets/
+
+
+root@DietPi:~/blkdm# nano wbbluptp.py
+root@DietPi:~/blkdm# python3 wbbluptp.py
+
+
+sudo nano /etc/systemd/system/wbbluptp.service
+
+[Unit]
+Description=RasPi_zeroWH Command Server
+After=bluetooth.service
+Requires=bluetooth.service
+
+[Service]
+ExecStart=/usr/bin/python3 /root/blkdm/wbbluptp.py
+Restart=always
+RestartSec=5
+User=root
+
+[Install]
+WantedBy=multi-user.target
+
+sudo systemctl daemon-reload
+sudo systemctl enable wbbluptp.service
+sudo systemctl start wbbluptp.service
+
+============ python 程序 =============
+
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+统一服务：ST7789 图片上传 + IP 屏 + BLE 命令 + Web 终端
+
+BLE 命令:
+  showip / showwifi / userwifi <编号|SSID> <密码> / reboot / ls / ps / ...
+
+userwifi 行为:
+  - 只写配置，不连接、不验证密码
+  - 直接写 /etc/NetworkManager/system-connections/<ssid>.nmconnection
+  - 绕开 nmcli 密码长度校验，任意长度/任意字符都写入
+  - 重启后由 NetworkManager 自动尝试连接
+"""
+
+import asyncio
+import base64
+import fcntl
+import json
+import logging
+import os
+import pty
+import re
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import termios
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+
+from aiohttp import web, WSMsgType
+from bless import (
+    BlessServer,
+    GATTCharacteristicProperties,
+    GATTAttributePermissions,
+)
+from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
+
+# ==================== 配置 ====================
+BASE_DIR        = os.path.dirname(os.path.abspath(__file__))
+UPLOAD_DIR      = os.path.join(BASE_DIR, "uploads")
+FB_PATH         = "/dev/fb1"
+TTY             = "/dev/tty1"
+
+AUTO_IP_DELAY   = 20
+MAX_UPLOAD_SIZE = 20 * 1024 * 1024
+ALLOWED_EXT     = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"}
+
+# ---- Web ----
+WEB_PORT                  = 9999
+WEB_BIND                  = "0.0.0.0"
+WEB_TERMINAL_SHELL        = "/bin/bash"
+WEB_TERMINAL_MAX_SESSIONS = 5
+WEB_ASSETS_DIRS           = [
+    "/root/blkdm/web_assets",
+    os.path.join(BASE_DIR, "web_assets"),
+]
+
+# ---- BLE ----
+DEVICE_NAME  = "RasPi_zeroWH"
+SERVICE_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
+CHAR_UUID    = "beb5483e-36e1-4688-b7f5-ea07361b26a8"
+
+CHUNK            = 20
+CHUNK_DELAY      = 0.01
+SEND_YIELD_EVERY = 4
+CMD_TIMEOUT      = 5
+MAX_REPLY        = 4096
+END_MARK         = b"\n[END]\n"
+IP_PUSH_DELAY    = 0.3
+REBOOT_DELAY     = 3
+
+# ---- WiFi ----
+WPA_CONF             = "/etc/wpa_supplicant/wpa_supplicant.conf"
+NM_CONF_DIR          = "/etc/NetworkManager/system-connections"
+WIFI_SCAN_TIMEOUT    = 15
+WIFI_CACHE_TTL       = 180
+
+ALLOW_ALL_COMMANDS = False
+USE_SHELL          = False
+ALLOWED = (
+    "ls", "pwd", "cd", "uname", "date", "uptime", "free", "df", "ps", "whoami",
+    "id", "ip", "ifconfig", "cat", "echo", "hostname", "lsblk", "vcgencmd",
+    "showip", "showwifi", "userwifi", "reboot",
+)
+
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+logger = logging.getLogger("unified")
+
+# ---- 全局状态 ----
+_loop             = None
+_server           = None
+_last_reply       = b"READY"
+_persist_cwd      = "/"
+_executor         = ThreadPoolExecutor(max_workers=6)
+_char_cache       = None
+_cmd_lock         = None
+_send_lock        = None
+_ip_timer_handle  = None
+_web_sessions     = 0
+_WEB_ASSETS_DIR   = None
+
+_wifi_list        = []
+_wifi_cache_ts    = 0.0
+_backend_cache    = ""
+_ip_cache         = {"ts": 0.0, "text": "", "url": ""}
+
+FB_AVAILABLE = os.path.exists(FB_PATH)
+
+
+# ==================== 基础工具 ====================
+
+def sanitize_filename(name: str) -> str:
+    name = os.path.basename(name)
+    name = re.sub(r"[^\w.\-\u4e00-\u9fff ]+", "_", name, flags=re.UNICODE)
+    if len(name) > 100:
+        root, ext = os.path.splitext(name)
+        name = root[:80] + ext
+    return name or "image"
+
+
+def get_fb_size():
+    with open("/sys/class/graphics/fb1/virtual_size") as f:
+        w, h = f.read().strip().split(",")
+        return int(w), int(h)
+
+
+def to_rgb565_bytes(img):
+    px = img.load()
+    w, h = img.size
+    out = bytearray(w * h * 2)
+    i = 0
+    pack = struct.pack
+    for y in range(h):
+        for x in range(w):
+            r, g, b = px[x, y]
+            v = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
+            out[i:i + 2] = pack("<H", v)
+            i += 2
+    return bytes(out)
+
+
+def write_fb(img):
+    with open(FB_PATH, "wb") as f:
+        f.write(to_rgb565_bytes(img))
+
+
+def fit_image(img, w, h):
+    img = img.convert("RGB")
+    img.thumbnail((w, h), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGB", (w, h), (0, 0, 0))
+    canvas.paste(img, ((w - img.width) // 2, (h - img.height) // 2))
+    return canvas
+
+
+def display_file(path: str):
+    if not FB_AVAILABLE:
+        raise RuntimeError(f"framebuffer {FB_PATH} not available")
+    src = Image.open(path)
+    w, h = get_fb_size()
+    write_fb(fit_image(src, w, h))
+
+
+def _which(name):
+    p = shutil.which(name)
+    if p:
+        return p
+    for d in ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin"):
+        c = os.path.join(d, name)
+        if os.path.exists(c):
+            return c
+    return None
+
+
+def _run(argv, timeout=10):
+    try:
+        p = subprocess.run(argv, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=timeout)
+        return (p.stdout or b"").decode("utf-8", "ignore")
+    except FileNotFoundError:
+        return "[NOTFOUND] " + " ".join(argv)
+    except subprocess.TimeoutExpired:
+        return "[TIMEOUT]"
+    except Exception as e:
+        return "[ERROR] " + str(e)
+
+
+def _detect_wlan():
+    try:
+        for n in sorted(os.listdir("/sys/class/net")):
+            if n.startswith("wlan") or n.startswith("wlp") or n.startswith("wlx"):
+                return n
+    except Exception:
+        pass
+    return "wlan0"
+
+
+WLAN_IFACE = _detect_wlan()
+
+
+# ==================== IP ====================
+
+def _is_ipv4(t):
+    p = t.split(".")
+    return len(p) == 4 and all(x.isdigit() and 0 <= int(x) <= 255 for x in p)
+
+
+def _default_route_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            return [s.getsockname()[0]]
+        finally:
+            s.close()
+    except Exception:
+        return []
+
+
+def _collect_ipv4():
+    addrs = []
+    try:
+        p = subprocess.run(["hostname", "-I"], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=3)
+        addrs = p.stdout.decode("utf-8", "ignore").split()
+    except Exception:
+        addrs = []
+    if not addrs:
+        addrs = _default_route_ip()
+    return [a for a in addrs if _is_ipv4(a)]
+
+
+def _ip_bundle():
+    now = time.time()
+    if now - _ip_cache["ts"] > 5.0:
+        a = _collect_ipv4()
+        if a:
+            _ip_cache["text"] = ", ".join(a)
+            _ip_cache["url"] = "\n".join(f"http://{x}:{WEB_PORT}/" for x in a)
+        else:
+            _ip_cache["text"] = _ip_cache["url"] = "未获取到 IPv4 地址"
+        _ip_cache["ts"] = now
+    return _ip_cache
+
+
+def get_ip() -> str:
+    ips = _collect_ipv4()
+    return ips[0] if ips else "no-ip"
+
+
+def get_ip_text() -> str:
+    return _ip_bundle()["text"]
+
+
+def get_ip_url_text() -> str:
+    return _ip_bundle()["url"]
+
+
+def get_ip_reply() -> bytes:
+    return f"[IP] {get_ip_text()}\n".encode()
+
+
+def get_ip_url_reply() -> bytes:
+    return f"[IP] {get_ip_url_text()}\n".encode()
+
+
+# ==================== IP 屏 ====================
+
+def show_ip_screen():
+    if not FB_AVAILABLE:
+        logger.warning("fb 不可用，跳过 IP 屏")
+        return
+    try:
+        w, h = get_fb_size()
+        img = Image.new("RGB", (w, h), (0, 0, 0))
+        d = ImageDraw.Draw(img)
+
+        try:
+            f_big = ImageFont.truetype(
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 22)
+            f_sm = ImageFont.truetype(
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 14)
+        except Exception:
+            try:
+                f_big = ImageFont.load_default(size=22)
+            except TypeError:
+                f_big = ImageFont.load_default()
+            f_sm = f_big
+
+        ip = get_ip()
+        host = socket.gethostname()
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        d.text((8, 10),  "DietPi", fill=(0, 255, 255),  font=f_big)
+        d.text((8, 40),  host,     fill=(255, 255, 255), font=f_sm)
+        d.text((8, 80),  "IP:",    fill=(255, 255, 0),  font=f_sm)
+        d.text((8, 100), ip,       fill=(255, 255, 255), font=f_big)
+        d.text((8, 140), now,      fill=(0, 255, 0),    font=f_sm)
+
+        try:
+            with open(TTY, "w") as t:
+                t.write(f"\033[2J\033[H")
+                t.write(f"DietPi {host}\n")
+                t.write(f"IP: {ip}\n")
+                t.write(f"{now}\n")
+        except Exception:
+            pass
+
+        write_fb(img)
+        logger.info("[auto] 已切换到 IP 屏：%s", ip)
+    except Exception as e:
+        logger.error("[auto] 显示 IP 屏失败：%s", e)
+
+
+def _fire_ip_screen():
+    global _ip_timer_handle
+    _ip_timer_handle = None
+    if _loop is None:
+        return
+    try:
+        _loop.run_in_executor(_executor, show_ip_screen)
+    except Exception as e:
+        logger.error("[auto] 调度 IP 屏失败：%s", e)
+
+
+def schedule_ip_screen(delay: int):
+    global _ip_timer_handle
+    if _ip_timer_handle is not None:
+        try:
+            _ip_timer_handle.cancel()
+        except Exception:
+            pass
+        _ip_timer_handle = None
+    if _loop is None:
+        return
+    _ip_timer_handle = _loop.call_later(delay, _fire_ip_screen)
+    logger.info("[auto] %d 秒后切换到 IP 屏", delay)
+
+
+def cancel_ip_timer():
+    global _ip_timer_handle
+    if _ip_timer_handle is not None:
+        try:
+            _ip_timer_handle.cancel()
+        except Exception:
+            pass
+        _ip_timer_handle = None
+        logger.info("[auto] 已取消定时切换（用户上传了新图片）")
+
+
+# ==================== 上传目录 ====================
+
+def latest_upload():
+    try:
+        files = []
+        for name in os.listdir(UPLOAD_DIR):
+            if os.path.splitext(name)[1].lower() not in ALLOWED_EXT:
+                continue
+            path = os.path.join(UPLOAD_DIR, name)
+            if os.path.isfile(path):
+                files.append((os.path.getmtime(path), path))
+        if not files:
+            return None
+        files.sort(reverse=True)
+        return files[0][1]
+    except Exception:
+        return None
+
+
+# ==================== WiFi 后端探测 ====================
+
+def _nmcli_manages_wlan():
+    out = _run(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "dev", "status"], timeout=6)
+    for line in out.splitlines():
+        c = [x.strip() for x in line.split(":")]
+        if len(c) >= 3 and c[0] == WLAN_IFACE and c[1] == "wifi" and c[2] and c[2] != "unmanaged":
+            return True
+    return False
+
+
+def wifi_backend():
+    global _backend_cache
+    if _backend_cache != "":
+        return _backend_cache
+    n = _which("nmcli")
+    w = _which("wpa_cli")
+    if n and _nmcli_manages_wlan():
+        _backend_cache = "nmcli"
+    elif w:
+        _backend_cache = "wpa_cli"
+    else:
+        _backend_cache = None
+    return _backend_cache
+
+
+def wifi_backend_name():
+    b = wifi_backend()
+    return {"nmcli": "NetworkManager(nmcli)",
+            "wpa_cli": "wpa_supplicant(wpa_cli)"}.get(b, "未找到 nmcli/wpa_cli")
+
+
+# ==================== WiFi 扫描 ====================
+
+def _dbm_to_quality(d):
+    try:
+        d = int(str(d).strip())
+    except Exception:
+        return 0
+    if d <= -100:
+        return 0
+    if d >= -40:
+        return 100
+    return min(100, max(0, 2 * (d + 100)))
+
+
+def _sec_from_flags(f):
+    f = (f or "").upper()
+    for k in ("WPA3", "WPA2", "WPA", "WEP"):
+        if k in f:
+            return k
+    return "OPEN"
+
+
+def _dedup_sort(nets):
+    b = {}
+    for e in nets:
+        s = e["ssid"]
+        if s not in b or e["quality"] > b[s]["quality"]:
+            b[s] = e
+    return sorted(b.values(), key=lambda x: x["quality"], reverse=True)
+
+
+def _scan_with_nmcli():
+    out = _run(["nmcli", "-t", "-f", "SSID,SIGNAL,SECURITY",
+                "dev", "wifi", "list", "--rescan", "yes"],
+               timeout=WIFI_SCAN_TIMEOUT)
+    nets = []
+    for line in out.splitlines():
+        line = line.rstrip("\r")
+        if ":" not in line:
+            continue
+        c = line.rsplit(":", 2)
+        if len(c) != 3:
+            continue
+        sr, sig, sec = c
+        ssid = sr.replace("\\:", ":").replace("\\\\", "\\").strip()
+        if not ssid:
+            continue
+        try:
+            q = int(sig.strip())
+        except Exception:
+            q = 0
+        sec = sec.strip().upper()
+        if not sec or sec in ("--", "NONE"):
+            sec = "OPEN"
+        elif "WPA3" in sec:
+            sec = "WPA3"
+        elif "WPA2" in sec:
+            sec = "WPA2"
+        elif "WPA" in sec:
+            sec = "WPA"
+        elif "WEP" in sec:
+            sec = "WEP"
+        nets.append({"ssid": ssid, "quality": q, "sec": sec})
+    return _dedup_sort(nets)
+
+
+def _scan_with_wpa_cli():
+    _run(["wpa_cli", "-i", WLAN_IFACE, "scan"], timeout=8)
+    time.sleep(4)
+    out = _run(["wpa_cli", "-i", WLAN_IFACE, "scan_results"], timeout=8)
+    nets = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        if "bssid" in line.lower() and "ssid" in line.lower():
+            continue
+        c = line.split("\t")
+        if len(c) < 5:
+            c = line.split(None, 4)
+        if len(c) < 5:
+            continue
+        _, _, sig, flags, ssid = c[:5]
+        ssid = ssid.strip()
+        if not ssid:
+            continue
+        if "[IBSS]" in flags or "P2P" in flags.upper():
+            continue
+        nets.append({"ssid": ssid, "quality": _dbm_to_quality(sig),
+                     "sec": _sec_from_flags(flags)})
+    return _dedup_sort(nets)
+
+
+def _scan_wifi():
+    b = wifi_backend()
+    if b == "nmcli":
+        return _scan_with_nmcli()
+    if b == "wpa_cli":
+        return _scan_with_wpa_cli()
+    return []
+
+
+def _format_wifi_list(nets):
+    if not nets:
+        return "[WIFI] 未扫描到网络\n".encode()
+    lines = [f"[WIFI] 共{len(nets)}个"]
+    for i, e in enumerate(nets, 1):
+        lines.append(f"{i} {e['ssid']}")
+    lines.append("userwifi 编号 密码")
+    return ("\n".join(lines) + "\n").encode()
+
+
+def handle_showwifi():
+    global _wifi_list, _wifi_cache_ts
+    if wifi_backend() is None:
+        return "[ERROR] 未找到 nmcli 或 wpa_cli\n".encode()
+    logger.info("扫描 WiFi: %s", wifi_backend_name())
+    nets = _scan_wifi()
+    _wifi_list = nets
+    _wifi_cache_ts = time.time()
+    logger.info("扫描完成: %d 个", len(nets))
+    return _format_wifi_list(nets)
+
+
+# ==================== WiFi 保存（**直接写文件，不校验密码**） ====================
+
+def _nm_enc(v: str) -> str:
+    """NetworkManager .nmconnection 值编码：特殊字符用 s:<base64>。"""
+    if any(c in v for c in '=;\n\r"\\'):
+        return "s:" + base64.b64encode(v.encode("utf-8")).decode("ascii")
+    return v
+
+
+def _save_via_nm_file(ssid, pwd):
+    """
+    直接写 /etc/NetworkManager/system-connections/<safe>.nmconnection。
+    完全绕开 nmcli 密码长度校验，任意长度/字符都写入。
+    重启后由 NetworkManager 自动尝试连接。
+    """
+    try:
+        os.makedirs(NM_CONF_DIR, exist_ok=True)
+
+        # 文件名:只保留安全字符，避免文件系统或 NM 解析问题
+        safe = re.sub(r'[^A-Za-z0-9_.-]', '_', ssid).strip('_') or "wifi"
+        safe = safe[:80]
+        path = os.path.join(NM_CONF_DIR, f"{safe}.nmconnection")
+
+        # 如果同名旧连接存在且**不是活动连接**，先删掉它（避免 NM 用旧配置）
+        act_out = _run(["nmcli", "-t", "-f", "NAME", "connection",
+                        "show", "--active"], timeout=5)
+        act_names = [l.strip() for l in act_out.splitlines() if l.strip()]
+
+        if ssid not in act_names:
+            all_out = _run(["nmcli", "-t", "-f", "NAME", "connection", "show"],
+                           timeout=5)
+            all_names = [l.strip() for l in all_out.splitlines() if l.strip()]
+            if ssid in all_names:
+                del_out = _run(["nmcli", "connection", "delete", ssid],
+                               timeout=10)
+                logger.info("nmcli delete 旧连接 %s: %s",
+                            ssid, del_out.strip()[:120])
+
+        # 构造 .nmconnection 内容
+        content = (
+            f"[connection]\n"
+            f"id={ssid}\n"
+            f"type=wifi\n"
+            f"interface-name={WLAN_IFACE}\n"
+            f"autoconnect=true\n"
+            f"\n"
+            f"[wifi]\n"
+            f"mode=infrastructure\n"
+            f"ssid={_nm_enc(ssid)}\n"
+            f"\n"
+        )
+        if pwd:
+            content += (
+                f"[wifi-security]\n"
+                f"key-mgmt=wpa-psk\n"
+                f"psk={_nm_enc(pwd)}\n"
+                f"\n"
+            )
+        content += (
+            f"[ipv4]\n"
+            f"method=auto\n"
+            f"\n"
+            f"[ipv6]\n"
+            f"method=auto\n"
+        )
+
+        with open(path, "w") as f:
+            f.write(content)
+        os.chmod(path, 0o600)
+
+        logger.info("已写入 %s (%d 字节, pwd_len=%d, ssid=%s)",
+                    path, len(content), len(pwd), ssid)
+
+        # 让 NM 重新读取磁盘上的配置（只是 reload，不会主动连接）
+        rel_out = _run(["nmcli", "connection", "reload"], timeout=10)
+        logger.info("nmcli connection reload: %s", rel_out.strip()[:120])
+
+        time.sleep(0.3)  # 给 NM 一点时间解析文件
+
+        # 简单验证：NM 是否能看到这个连接
+        chk_out = _run(["nmcli", "-t", "-f", "NAME", "connection", "show"],
+                       timeout=5)
+        chk_names = [l.strip() for l in chk_out.splitlines() if l.strip()]
+        if ssid in chk_names:
+            logger.info("NM 已识别到连接 %s", ssid)
+            return True, f"已保存到 {path}\nNM 已识别，重启后生效"
+        else:
+            logger.warning("NM 未在 connection show 里看到 %s，可能 SSID 名有特殊字符",
+                           ssid)
+            return True, f"已写入 {path}\n（NM 未在 show 里看到，可能是特殊字符 SSID，重启后观察）"
+
+    except Exception as e:
+        logger.exception("_save_via_nm_file 失败")
+        return False, f"写入失败: {e}"
+
+
+def _save_via_wpa_cli(ssid, pwd):
+    """
+    wpa_supplicant 环境：直接改写 /etc/wpa_supplicant/wpa_supplicant.conf。
+    """
+    try:
+        if not os.path.exists(WPA_CONF):
+            with open(WPA_CONF, "w") as f:
+                f.write("country=CN\n")
+                f.write("ctrl_interface=DIR=/var/run/wpa_supplicant GROUP=netdev\n")
+                f.write("update_config=1\n\n")
+        else:
+            with open(WPA_CONF, "r") as f:
+                c0 = f.read()
+            if "update_config=1" not in c0:
+                with open(WPA_CONF, "w") as f:
+                    f.write("update_config=1\n" + c0)
+
+        with open(WPA_CONF, "r") as f:
+            content = f.read()
+
+        ssid_escaped = re.escape(ssid)
+        pattern = re.compile(
+            r'\n\s*network\s*=\s*\{[^}]*ssid\s*=\s*"' + ssid_escaped + r'"[^}]*\}\s*',
+            re.DOTALL
+        )
+        new_content = pattern.sub('\n', content)
+
+        if pwd:
+            block = f'\nnetwork={{\n    ssid="{ssid}"\n    psk="{pwd}"\n}}\n'
+        else:
+            block = f'\nnetwork={{\n    ssid="{ssid}"\n    key_mgmt=NONE\n}}\n'
+        new_content += block
+
+        with open(WPA_CONF, "w") as f:
+            f.write(new_content)
+
+        logger.info("已写入 %s (ssid=%s, pwd_len=%d)", WPA_CONF, ssid, len(pwd))
+        return True, f"已写入 {WPA_CONF}"
+    except Exception as e:
+        logger.exception("_save_via_wpa_cli 失败")
+        return False, f"写入失败: {e}"
+
+
+def _save_wifi_config(ssid, pwd):
+    b = wifi_backend()
+    if b == "nmcli":
+        return _save_via_nm_file(ssid, pwd)
+    if b == "wpa_cli":
+        return _save_via_wpa_cli(ssid, pwd)
+    return False, "未找到 nmcli 或 wpa_cli"
+
+
+def handle_userwifi(arg):
+    arg = arg.strip()
+    if not arg:
+        return "用法: userwifi <编号|SSID> <密码>\n".encode()
+
+    # 解析 sel / pwd
+    if arg.split(None, 1)[0].isdigit():
+        p = arg.split(None, 1)
+        sel = p[0].strip()
+        pwd = p[1].strip() if len(p) > 1 else ""
+    else:
+        try:
+            toks = shlex.split(arg)
+        except Exception:
+            toks = arg.split()
+        if not toks:
+            return "用法: userwifi <编号|SSID> <密码>\n".encode()
+        sel = toks[0].strip()
+        pwd = toks[1].strip() if len(toks) > 1 else ""
+
+    # 编号 → SSID
+    if sel.isdigit():
+        idx = int(sel)
+        if not _wifi_list or (time.time() - _wifi_cache_ts) > WIFI_CACHE_TTL:
+            return "[ERROR] 编号缓存过期，先 showwifi\n".encode()
+        if idx < 1 or idx > len(_wifi_list):
+            return f"[ERROR] 范围 1-{len(_wifi_list)}\n".encode()
+        entry = _wifi_list[idx - 1]
+        ssid = entry["ssid"]
+    else:
+        ssid = sel
+
+    logger.info("userwifi: SSID=%s 密码长度=%d (仅写配置，不校验不连接)",
+                ssid, len(pwd))
+
+    ok, detail = _save_wifi_config(ssid, pwd)
+    if ok:
+        return (f"[OK] {ssid}\n"
+                f"{detail}\n"
+                f"重启生效 (无论密码对错，配置已写入)\n").encode()
+    return f"[ERROR] {detail}\n".encode()
+
+
+# ==================== 重启 ====================
+
+def _do_reboot():
+    time.sleep(REBOOT_DELAY)
+    se = _which("sync")
+    if se:
+        try:
+            subprocess.run([se], timeout=10)
+        except Exception:
+            pass
+    for name, argv in (("systemctl", ["systemctl", "reboot"]),
+                       ("reboot", ["reboot"])):
+        exe = _which(name)
+        if not exe:
+            continue
+        try:
+            subprocess.run([exe] + argv[1:], timeout=15)
+            return
+        except Exception as e:
+            logger.error("reboot 失败: %s", e)
+
+
+def handle_reboot():
+    threading.Thread(target=_do_reboot, daemon=True).start()
+    return f"[OK] {REBOOT_DELAY}秒后重启\n".encode()
+
+
+# ==================== 命令执行 ====================
+
+def is_allowed(cmd):
+    if ALLOW_ALL_COMMANDS:
+        return True
+    p = cmd.split()
+    return bool(p) and p[0] in ALLOWED
+
+
+def _mask_cmd(cmd):
+    p = cmd.split(None, 2)
+    if p and p[0] == "userwifi" and len(p) >= 3:
+        return f"{p[0]} {p[1]} ****"
+    return cmd
+
+
+def handle_cd(arg):
+    global _persist_cwd
+    t = arg.strip() or "/"
+    if not os.path.isabs(t):
+        t = os.path.join(_persist_cwd, t)
+    t = os.path.normpath(t)
+    if not os.path.isdir(t):
+        return f"[ERROR] 目录不存在: {t}\n".encode()
+    _persist_cwd = t
+    return f"[OK] {_persist_cwd}\n".encode()
+
+
+def execute(cmd):
+    try:
+        if USE_SHELL:
+            p = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, timeout=CMD_TIMEOUT,
+                               cwd=_persist_cwd)
+        else:
+            argv = shlex.split(cmd)
+            if not argv:
+                return b"[ERROR] empty\n"
+            p = subprocess.run(argv, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, timeout=CMD_TIMEOUT,
+                               cwd=_persist_cwd)
+        out = p.stdout or b""
+    except subprocess.TimeoutExpired:
+        out = f"[ERROR] 超时 {CMD_TIMEOUT}s\n".encode()
+    except FileNotFoundError:
+        out = b"[ERROR] not found\n"
+    except Exception as e:
+        out = f"[ERROR] {e}\n".encode()
+    if len(out) > MAX_REPLY:
+        out = out[:MAX_REPLY] + b"\n[TRUNCATED]\n"
+    return out
+
+
+# ==================== BLE 回调 ====================
+
+async def send_reply(data):
+    global _last_reply, _send_lock
+    if _send_lock is None:
+        _send_lock = asyncio.Lock()
+    async with _send_lock:
+        _last_reply = data
+        if _server is None:
+            logger.warning("send_reply: server is None，丢弃 %d 字节", len(data))
+            return
+        char = _char_cache or _server.get_characteristic(CHAR_UUID)
+        if char is None:
+            logger.warning("send_reply: char is None，丢弃 %d 字节", len(data))
+            return
+        payload = data + END_MARK
+        n_pkts = (len(payload) + CHUNK - 1) // CHUNK
+        logger.info("send_reply: %d bytes, %d packets (CHUNK=%d, DELAY=%.3fs)",
+                    len(payload), n_pkts, CHUNK, CHUNK_DELAY)
+        sent = 0
+        for i in range(0, len(payload), CHUNK):
+            char.value = bytearray(payload[i:i + CHUNK])
+            _server.update_value(SERVICE_UUID, CHAR_UUID)
+            sent += 1
+            if CHUNK_DELAY > 0:
+                await asyncio.sleep(CHUNK_DELAY)
+            elif sent % SEND_YIELD_EVERY == 0:
+                await asyncio.sleep(0)
+        if CHUNK_DELAY <= 0 and sent % SEND_YIELD_EVERY != 0:
+            await asyncio.sleep(0)
+        logger.info("send_reply: 已发送 %d/%d 包", sent, n_pkts)
+
+
+def on_read(characteristic, **kw):
+    return bytearray(_last_reply if _last_reply else b"READY")
+
+
+def on_start_notify(_ignored=None):
+    if _loop is None:
+        return
+    logger.info("BLE 订阅，推送 IP: %s", get_ip_url_text())
+
+    async def push():
+        await asyncio.sleep(IP_PUSH_DELAY)
+        await send_reply(get_ip_url_reply())
+
+    _loop.create_task(push())
+
+
+def on_stop_notify(_ignored=None):
+    logger.info("BLE 客户端断开")
+
+
+async def _do_job(cmd):
+    if not is_allowed(cmd):
+        await send_reply(f"[DENIED] {_mask_cmd(cmd)}\n".encode())
+        return
+    p = cmd.split(None, 1)
+    head = p[0]
+    arg = p[1] if len(p) > 1 else ""
+
+    if head == "cd":
+        await send_reply(handle_cd(arg))
+        return
+
+    if head == "showip":
+        await send_reply(get_ip_reply())
+        return
+
+    if head == "showwifi":
+        await send_reply(b"[WIFI] scanning...\n")
+
+        async def _bg_scan():
+            try:
+                out = await _loop.run_in_executor(_executor, handle_showwifi)
+                logger.info("showwifi 结果字节数=%d", len(out))
+                await send_reply(out)
+            except Exception as e:
+                logger.exception("showwifi 失败")
+                try:
+                    await send_reply(f"[WIFI] error: {e}\n".encode())
+                except Exception:
+                    pass
+
+        _loop.create_task(_bg_scan())
+        return
+
+    if head == "userwifi":
+        # 写文件很快，直接 executor 即可
+        out = await _loop.run_in_executor(_executor, handle_userwifi, arg)
+        logger.info("userwifi 结果字节数=%d", len(out))
+        await send_reply(out)
+        return
+
+    if head == "reboot":
+        await send_reply(handle_reboot())
+        return
+
+    out = await _loop.run_in_executor(_executor, execute, cmd)
+    await send_reply(out)
+
+
+async def _queued_job(cmd):
+    global _cmd_lock
+    if _cmd_lock is None:
+        _cmd_lock = asyncio.Lock()
+    async with _cmd_lock:
+        await _do_job(cmd)
+
+
+def schedule(cmd):
+    if _loop is None:
+        return
+    _loop.create_task(_queued_job(cmd))
+
+
+def on_write(characteristic, value, **kw):
+    cmd = bytes(value).decode("utf-8", "ignore").strip()
+    if not cmd:
+        return
+    logger.info("BLE 收到命令: %s", _mask_cmd(cmd))
+    schedule(cmd)
+
+
+# ==================== Web: 统一页面 ====================
+
+WEB_MAIN_HTML = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>RasPi_zeroWH 控制台</title>
+<link rel="stylesheet" href="/static/xterm.css"/>
+<style>
+* { box-sizing: border-box; }
+html, body { margin:0; padding:0; height:100%; font-family:-apple-system,sans-serif; background:#f5f5f5; }
+.tabs { background:#2c2c2c; display:flex; }
+.tabs button { background:transparent; color:#aaa; border:none; padding:12px 24px;
+  cursor:pointer; font-size:14px; border-bottom:3px solid transparent; }
+.tabs button:hover { color:#fff; }
+.tabs button.active { color:#fff; border-bottom-color:#007bff; }
+.tab-content { display:none; }
+.tab-content.active { display:block; }
+.upload-container { max-width:500px; margin:30px auto; background:#fff; padding:30px;
+  border-radius:8px; box-shadow:0 2px 8px rgba(0,0,0,.1); }
+.upload-container h2 { margin-top:0; }
+.upload-container form { margin:20px 0; }
+.upload-container input[type="file"] { display:block; margin:10px 0; }
+.upload-container button { background:#007bff; color:#fff; border:none; padding:10px 20px;
+  border-radius:4px; cursor:pointer; font-size:14px; }
+.upload-container button:hover { background:#0056b3; }
+.hint { color:#888; font-size:.9em; }
+.msg { color:#28a745; }
+.err { color:#dc3545; }
+#terminal-wrap { position:relative; background:#000; height:calc(100vh - 44px); }
+#terminal { width:100%; height:100%; }
+#terminal-status { position:absolute; top:8px; right:12px; color:#888;
+  font:12px monospace; z-index:10; pointer-events:none; }
+</style>
+</head><body>
+
+<div class="tabs">
+  <button id="btn-upload"{{BTN_UPLOAD_ACTIVE}} onclick="showTab('upload')">📷 图片上传</button>
+  <button id="btn-terminal"{{BTN_TERMINAL_ACTIVE}} onclick="showTab('terminal')">💻 Web 终端</button>
+</div>
+
+<div id="upload-tab" class="tab-content{{UPLOAD_ACTIVE}}">
+  <div class="upload-container">
+    <h2>上传图片到 ST7789</h2>
+    <form method="post" enctype="multipart/form-data" action="/upload">
+      <input type="file" name="image" accept="image/*" required>
+      <button type="submit">显示到屏幕</button>
+    </form>
+    <!--MSG_BLOCK-->
+    <p class="hint">图片保存到 <code>uploads/</code>；程序启动时显示最新一张，
+    {{DELAY}} 秒后自动切换到 IP 屏。其他接口：
+    <a href="/replay">/replay</a>、<a href="/ip">/ip</a>。</p>
+  </div>
+</div>
+
+<div id="terminal-tab" class="tab-content{{TERMINAL_ACTIVE}}">
+  <div id="terminal-wrap">
+    <div id="terminal-status">loading...</div>
+    <div id="terminal"></div>
+  </div>
+</div>
+
+<script src="/static/xterm.js"></script>
+<script src="/static/addon-fit.js"></script>
+<script>
+let term=null, fitAddon=null, ws=null, termInited=false;
+
+function showTab(name){
+  document.querySelectorAll('.tab-content').forEach(el=>el.classList.remove('active'));
+  document.querySelectorAll('.tabs button').forEach(el=>el.classList.remove('active'));
+  document.getElementById(name+'-tab').classList.add('active');
+  document.getElementById('btn-'+name).classList.add('active');
+  if(name==='terminal'){
+    if(!termInited){ initTerminal(); }
+    else { setTimeout(()=>{ try{fitAddon.fit(); sendResize();}catch(e){} }, 50); }
+  }
+}
+
+function initTerminal(){
+  termInited = true;
+  const statusEl = document.getElementById('terminal-status');
+  if(typeof Terminal === 'undefined'){
+    statusEl.textContent='xterm.js 未加载'; statusEl.style.color='#f55'; return;
+  }
+  if(typeof FitAddon === 'undefined'){
+    statusEl.textContent='FitAddon 未加载'; statusEl.style.color='#f55'; return;
+  }
+  term = new Terminal({
+    cursorBlink:true, fontSize:14, fontFamily:'monospace',
+    theme:{ background:'#000000', foreground:'#e0e0e0' }
+  });
+  fitAddon = new FitAddon.FitAddon();
+  term.loadAddon(fitAddon);
+  term.open(document.getElementById('terminal'));
+  setTimeout(()=>{ try{fitAddon.fit();}catch(e){} }, 50);
+
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  ws = new WebSocket(proto + location.host + '/ws');
+  ws.binaryType = 'arraybuffer';
+  ws.onopen  = ()=>{ statusEl.textContent='connected'; statusEl.style.color='#888'; sendResize(); };
+  ws.onclose = ()=>{ statusEl.textContent='disconnected'; statusEl.style.color='#888'; };
+  ws.onerror = ()=>{ statusEl.textContent='error'; statusEl.style.color='#f55'; };
+  ws.onmessage = (ev)=>{
+    if(typeof ev.data === 'string') term.write(ev.data);
+    else term.write(new Uint8Array(ev.data));
+  };
+  term.onData((d)=>{ if(ws.readyState === WebSocket.OPEN) ws.send(d); });
+}
+
+function sendResize(){
+  if(!ws || ws.readyState !== WebSocket.OPEN || !term) return;
+  ws.send(JSON.stringify({type:'resize', cols:term.cols, rows:term.rows}));
+}
+
+window.addEventListener('resize', ()=>{
+  if(termInited && term && fitAddon){
+    try{fitAddon.fit(); sendResize();}catch(e){}
+  }
+});
+
+if(document.getElementById('terminal-tab').classList.contains('active')){
+  initTerminal();
+}
+</script>
+</body></html>
+"""
+
+
+def _render_page(msg: str = "", err: str = "") -> str:
+    parts = []
+    if msg:
+        parts.append(f'<p class="msg">{msg}</p>')
+    if err:
+        parts.append(f'<p class="err">{err}</p>')
+
+    has_result = bool(msg or err)
+    if has_result:
+        upload_active      = " active"
+        terminal_active    = ""
+        btn_upload_active  = " active"
+        btn_term_active    = ""
+    else:
+        upload_active      = ""
+        terminal_active    = " active"
+        btn_upload_active  = ""
+        btn_term_active    = " active"
+
+    return (WEB_MAIN_HTML
+            .replace("{{UPLOAD_ACTIVE}}",       upload_active)
+            .replace("{{TERMINAL_ACTIVE}}",     terminal_active)
+            .replace("{{BTN_UPLOAD_ACTIVE}}",   btn_upload_active)
+            .replace("{{BTN_TERMINAL_ACTIVE}}", btn_term_active)
+            .replace("<!--MSG_BLOCK-->",        "\n".join(parts))
+            .replace("{{DELAY}}",               str(AUTO_IP_DELAY)))
+
+
+async def handle_index(request):
+    return web.Response(text=_render_page(), content_type="text/html")
+
+
+async def handle_upload(request):
+    try:
+        data = await request.post()
+    except web.HTTPRequestEntityTooLarge:
+        return web.Response(text=_render_page(err="文件太大"),
+                            content_type="text/html", status=413)
+    except Exception as e:
+        return web.Response(text=_render_page(err=f"上传失败: {e}"),
+                            content_type="text/html")
+
+    f = data.get("image")
+    if not isinstance(f, web.FileField) or not f.filename:
+        return web.Response(text=_render_page(err="请选择一张图片"),
+                            content_type="text/html")
+
+    original = sanitize_filename(f.filename)
+    ext = os.path.splitext(original)[1].lower()
+    if ext not in ALLOWED_EXT:
+        return web.Response(text=_render_page(err=f"不支持的格式: {ext or '(无扩展名)'}"),
+                            content_type="text/html")
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    base = f"{ts}_{original}"
+    root, ext2 = os.path.splitext(base)
+    save_path = os.path.join(UPLOAD_DIR, base)
+    i = 1
+    while os.path.exists(save_path):
+        save_path = os.path.join(UPLOAD_DIR, f"{root}_{i}{ext2}")
+        i += 1
+
+    try:
+        with open(save_path, "wb") as fp:
+            while True:
+                chunk = f.file.read(65536)
+                if not chunk:
+                    break
+                fp.write(chunk)
+    except Exception as e:
+        return web.Response(text=_render_page(err=f"保存失败: {e}"),
+                            content_type="text/html")
+
+    if not FB_AVAILABLE:
+        return web.Response(text=_render_page(
+            msg=f"已保存（framebuffer 不可用）：{os.path.basename(save_path)}"),
+            content_type="text/html")
+
+    try:
+        await _loop.run_in_executor(_executor, display_file, save_path)
+    except UnidentifiedImageError:
+        try:
+            os.remove(save_path)
+        except Exception:
+            pass
+        return web.Response(text=_render_page(err="无法解析该图片，已删除"),
+                            content_type="text/html")
+    except Exception as e:
+        return web.Response(text=_render_page(err=f"已保存但显示失败：{e}"),
+                            content_type="text/html")
+
+    cancel_ip_timer()
+    return web.Response(
+        text=_render_page(msg=f"已显示并保存：{os.path.basename(save_path)}"),
+        content_type="text/html")
+
+
+async def handle_replay(request):
+    latest = latest_upload()
+    if not latest:
+        return web.Response(text="uploads 目录为空\n", status=404,
+                            content_type="text/plain")
+    try:
+        await _loop.run_in_executor(_executor, display_file, latest)
+    except Exception as e:
+        return web.Response(text=f"失败: {e}\n", status=500,
+                            content_type="text/plain")
+    return web.Response(text=f"已重放: {os.path.basename(latest)}\n",
+                        content_type="text/plain")
+
+
+async def handle_ip(request):
+    if FB_AVAILABLE:
+        await _loop.run_in_executor(_executor, show_ip_screen)
+    return web.Response(text=f"IP: {get_ip()}\n", content_type="text/plain")
+
+
+# ==================== Web 终端 (pty + ws) ====================
+
+def _set_pty_size(fd, rows, cols):
+    try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ,
+                    struct.pack("HHHH", rows, cols, 0, 0))
+    except Exception:
+        pass
+
+
+async def web_terminal_ws(request):
+    global _web_sessions
+    if _web_sessions >= WEB_TERMINAL_MAX_SESSIONS:
+        return web.Response(status=503, text="too many sessions")
+    ws = web.WebSocketResponse()
+    await ws.prepare(request)
+
+    master, slave = pty.openpty()
+    pid = os.fork()
+    if pid == 0:
+        os.close(master)
+        os.setsid()
+        os.dup2(slave, 0)
+        os.dup2(slave, 1)
+        os.dup2(slave, 2)
+        if slave > 2:
+            os.close(slave)
+        try:
+            os.execv(WEB_TERMINAL_SHELL, [WEB_TERMINAL_SHELL])
+        except Exception:
+            os._exit(1)
+
+    os.close(slave)
+    _web_sessions += 1
+    logger.info("Web 终端连接 pid=%d sessions=%d", pid, _web_sessions)
+
+    loop = asyncio.get_running_loop()
+    q = asyncio.Queue()
+    flags = fcntl.fcntl(master, fcntl.F_GETFL)
+    fcntl.fcntl(master, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+
+    def _read():
+        try:
+            data = os.read(master, 4096)
+            if data:
+                loop.create_task(q.put(data))
+            else:
+                loop.remove_reader(master)
+                loop.create_task(q.put(None))
+        except OSError:
+            loop.remove_reader(master)
+            loop.create_task(q.put(None))
+
+    loop.add_reader(master, _read)
+
+    async def _sender():
+        while True:
+            d = await q.get()
+            if d is None:
+                break
+            try:
+                await ws.send_bytes(d)
+            except Exception:
+                break
+
+    st = asyncio.create_task(_sender())
+    try:
+        async for msg in ws:
+            if msg.type == WSMsgType.TEXT:
+                try:
+                    o = json.loads(msg.data)
+                    if isinstance(o, dict) and o.get("type") == "resize":
+                        _set_pty_size(master, int(o["rows"]), int(o["cols"]))
+                        continue
+                except Exception:
+                    pass
+                os.write(master, msg.data.encode("utf-8", "ignore"))
+            elif msg.type == WSMsgType.BINARY:
+                os.write(master, msg.data)
+            elif msg.type == WSMsgType.ERROR:
+                break
+    finally:
+        loop.remove_reader(master)
+        try:
+            os.close(master)
+        except Exception:
+            pass
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+        await st
+        _web_sessions -= 1
+        logger.info("Web 终端断开 pid=%d sessions=%d", pid, _web_sessions)
+
+    return ws
+
+
+def _resolve_assets_dir():
+    need = ["xterm.js", "xterm.css", "addon-fit.js"]
+    for d in WEB_ASSETS_DIRS:
+        if os.path.isdir(d) and all(os.path.exists(os.path.join(d, f)) for f in need):
+            return d
+    for d in WEB_ASSETS_DIRS:
+        if os.path.isdir(d):
+            return d
+    return WEB_ASSETS_DIRS[0]
+
+
+def _check_web_assets():
+    global _WEB_ASSETS_DIR
+    _WEB_ASSETS_DIR = _resolve_assets_dir()
+    need = ["xterm.js", "xterm.css", "addon-fit.js"]
+    missing = [f for f in need
+               if not os.path.exists(os.path.join(_WEB_ASSETS_DIR, f))]
+    if missing:
+        logger.warning("Web 静态资源缺失: %s —— 请在 %s 放置，否则终端会黑屏",
+                       ", ".join(missing), _WEB_ASSETS_DIR)
+        return False
+    return True
+
+
+# ==================== 启动 ====================
+
+async def _start_ble():
+    global _server, _last_reply, _char_cache
+    server = BlessServer(name=DEVICE_NAME, loop=_loop)
+    server.read_request_func = on_read
+    server.write_request_func = on_write
+    await server.add_new_service(SERVICE_UUID)
+    await server.add_new_characteristic(
+        SERVICE_UUID, CHAR_UUID,
+        GATTCharacteristicProperties.read
+        | GATTCharacteristicProperties.write
+        | GATTCharacteristicProperties.write_without_response
+        | GATTCharacteristicProperties.notify,
+        bytearray(get_ip_url_reply()),
+        GATTAttributePermissions.readable | GATTAttributePermissions.writeable,
+    )
+    _server = server
+    await server.start()
+    server.app.StartNotify = on_start_notify
+    server.app.StopNotify = on_stop_notify
+    _last_reply = get_ip_url_reply()
+    _char_cache = server.get_characteristic(CHAR_UUID)
+    logger.info("BLE 已启动: %s | IP %s", DEVICE_NAME, get_ip_text())
+
+
+async def _start_web():
+    _check_web_assets()
+    app = web.Application(client_max_size=MAX_UPLOAD_SIZE)
+    app.router.add_get("/", handle_index)
+    app.router.add_post("/upload", handle_upload)
+    app.router.add_get("/replay", handle_replay)
+    app.router.add_get("/ip", handle_ip)
+    app.router.add_get("/ws", web_terminal_ws)
+    if _WEB_ASSETS_DIR and os.path.isdir(_WEB_ASSETS_DIR):
+        app.router.add_static("/static", _WEB_ASSETS_DIR, show_index=False)
+    else:
+        logger.warning("静态资源目录不存在: %s", _WEB_ASSETS_DIR)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, WEB_BIND, WEB_PORT)
+    await site.start()
+    logger.info("Web 已启动: http://%s:%d/", get_ip(), WEB_PORT)
+
+
+async def _initial_display():
+    if not FB_AVAILABLE:
+        logger.warning("framebuffer %s 不可用，跳过初始显示", FB_PATH)
+        return
+    latest = latest_upload()
+    if latest:
+        try:
+            await _loop.run_in_executor(_executor, display_file, latest)
+            logger.info("startup: 显示最新图片 %s", latest)
+            schedule_ip_screen(AUTO_IP_DELAY)
+            return
+        except Exception as e:
+            logger.error("startup: 加载图片失败 %s", e)
+    await _loop.run_in_executor(_executor, show_ip_screen)
+
+
+async def run(loop):
+    global _loop, _cmd_lock, _send_lock
+    _loop = loop
+    _cmd_lock = asyncio.Lock()
+    _send_lock = asyncio.Lock()
+
+    await _start_ble()
+    await _start_web()
+    await _initial_display()
+
+    while True:
+        await asyncio.sleep(1)
+
+
+def main():
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+    )
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        loop.run_until_complete(run(loop))
+    except KeyboardInterrupt:
+        logger.info("已停止")
+
+
+if __name__ == "__main__":
+    main()
