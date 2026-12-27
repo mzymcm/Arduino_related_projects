@@ -1,0 +1,131 @@
+DietPi + LXDE 中文输入法配置总结
+🧭 完整问题链回顾
+整个排查过程踩了四个坑，逐层递进：
+
+网络层：DietPi 安装时从 raw.githubusercontent.com 下载文件被阻断（curl exit 35）→ 用 hosts 固定 IP 绕过。
+
+自动登录层：LXDE 桌面装好后需要选 2: Automatic login + root 用户才能开机直进桌面。
+
+输入法启动层：Fcitx5 进程在跑但 D-Bus 连接失败、环境变量全部缺失、HOME 未设置导致启动中止。
+
+xrdp 会话层（根本原因）：xrdp 会话有独立的启动脚本 /etc/xrdp/startwm.sh，不会自动读取 /etc/environment 或 ~/.xprofile，所以之前所有环境变量设置对远程桌面全部无效。这是最后一直"调不出来"的真正卡点。
+
+✅ 最终有效配置（精简版）
+以下是从零重来一次就能一次成功的完整步骤。
+
+1. 安装必要软件
+bash
+sudo apt update
+sudo apt install fonts-wqy-zenhei fonts-wqy-microhei fonts-noto-cjk \
+                 fcitx5 fcitx5-chinese-addons fcitx5-config-qt \
+                 im-config dbus-x11
+2. 设置系统语言为中文
+bash
+sudo dpkg-reconfigure locales
+# 界面中选择 zh_CN.UTF-8，并设为默认
+或使用 sudo dietpi-config → Language/Regional Options → Locale → zh_CN.UTF-8。
+
+3. 设置输入法框架
+bash
+im-config -n fcitx5
+4. 写入全局环境变量（对本地会话有效）
+bash
+sudo tee -a /etc/environment << 'EOF'
+GTK_IM_MODULE=fcitx
+QT_IM_MODULE=fcitx
+XMODIFIERS=@im=fcitx
+EOF
+值用 fcitx 而非 fcitx5，兼容性更好。
+
+5. 创建 Fcitx5 自启动文件
+bash
+mkdir -p ~/.config/autostart
+cat > ~/.config/autostart/org.fcitx.Fcitx5.desktop << 'EOF'
+[Desktop Entry]
+Type=Application
+Name=Fcitx 5
+Comment=Start Fcitx 5 Input Method
+Exec=sh -c 'export HOME=/root; sleep 2; /usr/bin/fcitx5 -d'
+Icon=fcitx
+Terminal=false
+EOF
+sleep 2 等 D-Bus 就绪；export HOME=/root 防止 "Home is not set" 中止。
+
+6. 手动创建拼音输入法配置
+bash
+cat > ~/.config/fcitx5/profile << 'EOF'
+[Groups/0]
+Name=Default
+Default Layout=us
+DefaultIM=pinyin
+
+[Groups/0/Items/0]
+Name=keyboard-us
+Layout=
+
+[Groups/0/Items/1]
+Name=pinyin
+Layout=
+EOF
+7. 关键一步：修改 xrdp 启动脚本
+这是 xrdp 远程桌面下输入法能工作的决定性步骤。
+
+bash
+sudo nano /etc/xrdp/startwm.sh
+在 test -x /etc/X11/Xsession && exec /etc/X11/Xsession 这一行之前，插入：
+
+bash
+export GTK_IM_MODULE=fcitx
+export QT_IM_MODULE=fcitx
+export XMODIFIERS=@im=fcitx
+export HOME=/root
+
+export $(dbus-launch)
+修改后脚本末尾应为：
+
+bash
+if test -r /etc/profile; then
+        . /etc/profile
+fi
+
+if test -r ~/.profile; then
+        . ~/.profile
+fi
+
+export GTK_IM_MODULE=fcitx
+export QT_IM_MODULE=fcitx
+export XMODIFIERS=@im=fcitx
+export HOME=/root
+
+export $(dbus-launch)
+
+test -x /etc/X11/Xsession && exec /etc/X11/Xsession
+exec /bin/sh /etc/X11/Xsession
+8. 应用更改并重启
+bash
+sudo systemctl restart xrdp
+sudo reboot
+重启后断开并重新发起 xrdp 连接，在 LXDE 桌面中按 Ctrl + 空格 切换输入法，托盘应出现 Fcitx5 图标。
+
+🔑 核心要点（如果只想记 3 条）
+xrdp 会话不读 /etc/environment，必须通过 /etc/xrdp/startwm.sh 注入环境变量和 dbus-launch。这是 xrdp + 输入法失败最常见的根因。
+
+HOME 环境变量在自启动时可能丢失，在 Exec= 中显式 export HOME=/root。
+
+autostart 需要 sleep 延迟，等 LXDE 的 D-Bus 会话完全就绪后再启动 Fcitx5。
+
+🩺 出问题时快速自查
+在LXDE 桌面内的终端（不是 SSH）执行：
+
+bash
+# 1. 环境变量是否生效
+env | grep -E "(GTK_IM_MODULE|QT_IM_MODULE|XMODIFIERS|HOME)"
+
+# 2. 进程和 D-Bus 连接
+ps aux | grep fcitx5
+fcitx5-remote          # 返回数字=正常，报"无法连接"=D-Bus 未通
+
+# 3. 全量诊断
+fcitx5-diagnose
+如果 fcitx5-remote 仍报连接失败，99% 是 startwm.sh 修改没生效，回头检查那一行 export $(dbus-launch) 和 dbus-x11 包是否存在。
+
