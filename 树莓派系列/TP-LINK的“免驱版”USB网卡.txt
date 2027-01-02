@@ -1,0 +1,59 @@
+网卡目前处于 “驱动光盘模式 (Driver CD Mode)”，在 Linux 下变成无线网卡
+lsusb
+
+方案一：通过 apt 安装固件包（最推荐）
+sudo wget https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtlwifi/rtl8192fufw.bin -O /lib/firmware/rtlwifi/rtl8192fufw.bin
+2. 重新加载驱动并验证
+下载完成后，重新加载 rtl8xxxu 模块，并观察日志：
+sudo modprobe -r rtl8xxxu && sudo modprobe rtl8xxxu
+dmesg | grep rtl8xxxu | tail -10
+
+安装 usb_modeswitch 工具和最新数据包：
+sudo apt update
+sudo apt install -y usb-modeswitch usb-modeswitch-data
+创建一个配置文件：
+
+sudo tee /etc/usb_modeswitch.d/0bda:a192 >/dev/null <<'EOF'
+DefaultVendor=0x0bda
+DefaultProduct=0xa192
+TargetVendor=0x0bda
+TargetProduct=0xf192
+StandardEject=1
+EOF
+
+然后创建一个 udev 规则，让设备插入时自动执行切换：
+
+sudo tee /etc/udev/rules.d/99-realtek-modeswitch.rules >/dev/null <<'EOF'
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="0bda", ATTR{idProduct}=="a192", RUN+="/usr/sbin/usb_modeswitch -v 0bda -p a192 -c /etc/usb_modeswitch.d/0bda:a192"
+EOF
+
+重新加载规则并重插网卡：
+sudo udevadm control --reload-rules
+拔掉再插上你的 USB 网卡。
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+如果板载的wifi没了可以这样修
+
+sudo apt update
+sudo apt install --reinstall armbian-firmware
+
+sudo modprobe -r brcmfmac
+sudo modprobe brcmfmac

@@ -9,20 +9,48 @@ tar -xzf xterm.tgz
 tar -xzf addon-fit.tgz
 
 # 拷贝文件
+mkdir /root/blkdm
+mkdir /root/blkdm/web_assets
 cp package/lib/xterm.js       /root/blkdm/web_assets/
 cp package/css/xterm.css      /root/blkdm/web_assets/
 cp package/lib/addon-fit.js   /root/blkdm/web_assets/  # 注意：这里可能解压后是两个 package 目录，请根据实际情况操作
 
-sudo pip3 install aiohttp --break-system-packages
+sudo apt update
+sudo apt install python3-pip
+
+sudo apt update
+sudo apt install -y bluez bluetooth dbus libdbus-1-dev libglib2.0-dev pkg-config
+
+sudo apt install -y python3-pip python3-dbus python3-gi bluez
+pip3 install bless -i https://pypi.tuna.tsinghua.edu.cn/simple  --break-system-packages
+
+sudo apt install -y python3-aiohttp
+
+dietpi-config 打开蓝牙
+
+sudo nano /etc/systemd/system/nanopi-ble.service
+
+[Unit]
+Description=NanoPi BLE Command Server
+After=bluetooth.service
+Requires=bluetooth.service
+
+[Service]
+ExecStart=/usr/bin/python3 /root/blkdm/ble_cmd_server.py
+Restart=always
+RestartSec=5
+User=root
+
+[Install]
+WantedBy=multi-user.target
+
+sudo systemctl daemon-reload
+sudo systemctl enable nanopi-ble.service
+sudo systemctl start nanopi-ble.service
 
 
 
-
-
-
-
-
-
+nano /root/blkdm/ble_cmd_server.py
 
 
 
